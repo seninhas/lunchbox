@@ -40,6 +40,17 @@ stable 10 s after the boat. Play-MyRig now sets `VICTORY_STAND_IN_ALPHA=0` by it
   A wake for a slot that sampled eviction put back carries its heap's id, so a new heap
   at a reused address is not woken in its place.
 
+### Open
+
+- **#21 Buffers named for the debug layer** (`host.rs`). Diagnostics only.
+  - **Problem:** the 0x400 COPY_DEST errors (127,392 in run G) name buffers only by
+    address, so it is not clear which buffers the copy in `host/place.rs` `place_copy`
+    and the root shader-resource read in the same list are about. The names the layer
+    already gives its buffers ("title memory ...", "list scratch ...") were set only with
+    device-removed data on.
+  - **Change:** with `VICTORY_D3D12_DEBUG=1` in a diagnostics build, they are set too.
+    No barrier changes. Release builds are unchanged.
+
 ### Not merged
 
 - **#13 Upstream hotfixes** (8 commits from trustno1-coder main since 829188e). **Closed.**

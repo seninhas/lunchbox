@@ -1291,7 +1291,7 @@ fn create() -> anyhow::Result<Host> {
     // SAFETY: plain D3D12 object creation with valid descriptions.
     unsafe {
         // The debug layer only in builds with diagnostics.
-        let debug = cfg!(feature = "diagnostics") && crate::switch::on("VICTORY_D3D12_DEBUG");
+        let debug = debug_layer_on();
         if debug {
             let mut layer: Option<ID3D12Debug> = None;
             match D3D12GetDebugInterface(&mut layer) {
@@ -2515,6 +2515,13 @@ pub(crate) fn dred_light() -> bool {
     })
 }
 
+/// Whether the D3D12 debug layer is on: `VICTORY_D3D12_DEBUG` in a
+/// diagnostics build.
+pub(crate) fn debug_layer_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| cfg!(feature = "diagnostics") && crate::switch::on("VICTORY_D3D12_DEBUG"))
+}
+
 /// Any of the three.
 pub(crate) fn dred_any() -> bool {
     dred_on() || dred_light() || dred_faults()
@@ -2719,7 +2726,8 @@ fn gpu_times() -> bool {
 }
 
 /// Names a host object for the device-removed report, which names the
-/// allocations a page fault hit (only with device-removed data on), or for
+/// allocations a page fault hit (only with device-removed data on), for the
+/// debug layer's messages (`VICTORY_D3D12_DEBUG`, diagnostics builds), or for
 /// the frame recorder (`VICTORY_RECORD`).
 pub(crate) fn name(object: &impl Interface, text: impl FnOnce() -> String) {
     #[cfg(feature = "diagnostics")]
@@ -2738,7 +2746,7 @@ fn name_it(object: &impl Interface, text: impl FnOnce() -> String) {
     if crate::replay::record::on() {
         let text = text();
         crate::replay::record::name(object, &text);
-        if dred_any()
+        if (dred_any() || debug_layer_on())
             && let Ok(object) = object.cast::<ID3D12Object>()
         {
             // SAFETY: a plain call on a live object.
@@ -2746,7 +2754,10 @@ fn name_it(object: &impl Interface, text: impl FnOnce() -> String) {
         }
         return;
     }
-    if dred_any()
+    // With the debug layer on too: its messages then say which buffer, for
+    // example which title memory or list scratch a COPY_DEST error is about
+    // (`host/place.rs` `place_copy`), instead of only an address.
+    if (dred_any() || debug_layer_on())
         && let Ok(object) = object.cast::<ID3D12Object>()
     {
         // SAFETY: a plain call on a live object.
