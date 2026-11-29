@@ -3559,8 +3559,17 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
     for at in oldest_covering(copies, need) {
         // (A slot another thread was making is not waited for, as this
         // holds the table: the texture is in use then, and stays.)
-        let (reset, _busy) = crate::descriptor::evict_slots(at, &slots[&at]);
+        let (reset, busy) = crate::descriptor::evict_slots(at, &slots[&at]);
         SLOT_EVICT[2].fetch_add(reset, Relaxed);
+        // A slot another thread is still making: the texture stays. Evicting
+        // it would drop the host copy under that thread (trustno1-coder/
+        // VIctory-NVIDIA#2877). Its slots are made again, as for a texture
+        // used meanwhile below.
+        if busy {
+            SLOT_EVICT[6].fetch_add(1, Relaxed);
+            crate::descriptor::texture_made(at);
+            continue;
+        }
         let outcome = {
             let all = textures();
             if !all.contains(&at) {
