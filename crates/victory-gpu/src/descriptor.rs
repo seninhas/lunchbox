@@ -1168,6 +1168,169 @@ pub(crate) fn constant_slot(
     }
 }
 
+/// Per-thread scratch buffers reused by [`constant_slots`].
+#[cfg(windows)]
+#[derive(Default)]
+struct ConstantSlotScratch {
+    single: Vec<(u32, u64, u32)>,
+    groups: Vec<(usize, bool, Vec<(u32, u64, u32)>)>,
+}
+
+#[cfg(windows)]
+std::thread_local! {
+    static CONSTANT_SLOT_SCRATCH: std::cell::RefCell<ConstantSlotScratch> =
+        const { std::cell::RefCell::new(ConstantSlotScratch {
+            single: Vec::new(),
+            groups: Vec::new(),
+        }) };
+}
+
+/// Batched [`constant_slot`] for many dynamic slots pointing into the same
+/// `buffer`, acquiring `SHADER_HEAPS`'s read lock once, grouping entries by
+/// destination heap while preserving input slot order within each heap, and
+/// reusing per-thread scratch storage.
+/// Ported from `readmet3xt-lab/foxhound` commit `6c67166d` (PR #36, by Dilim0n, GPL-3.0-or-later).
+#[cfg(windows)]
+pub(crate) fn constant_slots(
+    buffer: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    slots: &[(usize, u32, u64, u32)],
+) {
+    if slots.is_empty() {
+        return;
+    }
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let resolve = |heap: usize| -> Option<&host::HostHeap> {
+        if heaps.iter().any(|&(_, _, id)| id == heap) {
+            // SAFETY: registered heaps are live (removed when dropped, which
+            // takes the `SHADER_HEAPS` write lock we hold shared here).
+            unsafe { &*(heap as *const Heap) }.host.get()?.as_ref()
+        } else {
+            None
+        }
+    };
+
+    fn init_group<'a>(
+        groups: &mut Vec<(usize, bool, Vec<(u32, u64, u32)>)>,
+        active: &mut usize,
+        hosts: &mut [Option<&'a host::HostHeap>; 16],
+        heap: usize,
+        host: Option<&'a host::HostHeap>,
+    ) -> usize {
+        let pos = *active;
+        *active += 1;
+        if let Some(entry) = groups.get_mut(pos) {
+            entry.0 = heap;
+            entry.1 = host.is_some();
+            entry.2.clear();
+        } else {
+            groups.push((heap, host.is_some(), Vec::new()));
+        }
+        if pos < hosts.len() {
+            hosts[pos] = host;
+        }
+        pos
+    }
+
+    let mut scratch = CONSTANT_SLOT_SCRATCH.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+    scratch.single.clear();
+
+    let mut first_heap: Option<(usize, Option<&host::HostHeap>)> = None;
+    let mut active_groups = 0usize;
+    let mut hosts_stack: [Option<&host::HostHeap>; 16] = [None; 16];
+
+    for &(heap, index, gpu, size) in slots {
+        if active_groups == 0 {
+            match first_heap {
+                Some((h0, host0)) if h0 == heap => {
+                    if host0.is_some() {
+                        scratch.single.push((index, gpu, size));
+                    }
+                    continue;
+                }
+                None => {
+                    let host = resolve(heap);
+                    first_heap = Some((heap, host));
+                    if host.is_some() {
+                        scratch.single.push((index, gpu, size));
+                    }
+                    continue;
+                }
+                Some((h0, host0)) => {
+                    let pos0 = init_group(
+                        &mut scratch.groups,
+                        &mut active_groups,
+                        &mut hosts_stack,
+                        h0,
+                        host0,
+                    );
+                    scratch.groups[pos0].2.extend_from_slice(&scratch.single);
+                    scratch.single.clear();
+                }
+            }
+        }
+
+        if let Some(pos) = scratch.groups[..active_groups]
+            .iter()
+            .position(|(id, _, _)| *id == heap)
+        {
+            if scratch.groups[pos].1 {
+                scratch.groups[pos].2.push((index, gpu, size));
+            }
+        } else {
+            let host = resolve(heap);
+            let pos = init_group(
+                &mut scratch.groups,
+                &mut active_groups,
+                &mut hosts_stack,
+                heap,
+                host,
+            );
+            if host.is_some() {
+                scratch.groups[pos].2.push((index, gpu, size));
+            }
+        }
+    }
+
+    if active_groups == 0 {
+        if let Some((_, Some(host))) = first_heap
+            && !scratch.single.is_empty()
+        {
+            host.constant_at_batch(buffer, &scratch.single);
+        }
+        scratch.single.clear();
+    } else {
+        for (pos, (heap, valid, list)) in scratch.groups[..active_groups].iter_mut().enumerate() {
+            if *valid && !list.is_empty() {
+                let host = if pos < hosts_stack.len() {
+                    hosts_stack[pos]
+                } else {
+                    resolve(*heap)
+                };
+                if let Some(host) = host {
+                    host.constant_at_batch(buffer, list);
+                }
+            }
+            list.clear();
+            if list.capacity() > 16_384 {
+                list.shrink_to(16_384);
+            }
+        }
+    }
+
+    if scratch.single.capacity() > 16_384 {
+        scratch.single.shrink_to(16_384);
+    }
+    if scratch.groups.len() > 64 {
+        scratch.groups.truncate(64);
+    }
+    if scratch.groups.capacity() > 64 {
+        scratch.groups.shrink_to(64);
+    }
+    CONSTANT_SLOT_SCRATCH.with(|cell| {
+        *cell.borrow_mut() = scratch;
+    });
+}
+
 #[cfg(windows)]
 impl Drop for Heap {
     fn drop(&mut self) {
@@ -3472,6 +3635,85 @@ mod dynamic_slots_tests {
         release_dynamic(addr1, id1, keep1, 3, true);
         assert_eq!(host1.free_dynamic(), free1_init);
 
+        release(h2);
+        release(h1);
+    }
+
+    #[test]
+    fn constant_slots_batches_across_heaps_and_handles_empty_or_stale() {
+        let desc = HeapDesc { kind: VIEWS_KIND, count: 8, flags: SHADER_VISIBLE, nodes: 1 };
+        let Some(h_dev) = crate::host::host() else { return };
+        let Some((buf_a, _)) = h_dev.upload_buffer(1024) else { return };
+        constant_slots(&buf_a, &[]);
+
+        let make_heap = || -> This {
+            let mut h = std::ptr::null();
+            assert_eq!(create(desc, Placement { address: 0, size: 0 }, &mut h), S_OK);
+            h
+        };
+        let h1 = make_heap();
+        let Some(host1) = heap(h1).host() else {
+            release(h1);
+            return;
+        };
+        let h2 = make_heap();
+        let Some(host2) = heap(h2).host() else {
+            release(h2);
+            release(h1);
+            return;
+        };
+        let Some((buf_b, _)) = h_dev.upload_buffer(1024) else {
+            release(h2);
+            release(h1);
+            return;
+        };
+        // SAFETY: live buffers.
+        let (gpu_a, gpu_b) = unsafe { (buf_a.GetGPUVirtualAddress(), buf_b.GetGPUVirtualAddress()) };
+        let s1 = host1.dynamic(2).unwrap();
+        let s2 = host2.dynamic(1).unwrap();
+        let refs_a_before = crate::host::references(&buf_a);
+
+        // Single-heap fast path followed by interleaved multi-heap batches,
+        // duplicate slot writes, stale/unregistered heaps, and scratch reuse.
+        let single_only = [
+            (h1 as usize, s1, gpu_a, 256),
+            (h1 as usize, s1 + 1, gpu_a + 256, 256),
+        ];
+        constant_slots(&buf_a, &single_only);
+        assert_eq!(crate::host::references(&buf_a), refs_a_before + 2);
+
+        let entries = [
+            (h1 as usize, s1, gpu_a, 256),
+            (h2 as usize, s2, gpu_a + 256, 256),
+            (0xDEAD_BEEFusize, 0, gpu_a, 256), // unregistered heap skipped safely
+            (h1 as usize, s1 + 1, gpu_a + 512, 256),
+            (h2 as usize, s2, gpu_a + 768, 256), // interleaved overwrite on h2
+        ];
+        constant_slots(&buf_a, &entries);
+        // Three valid distinct slots across h1 and h2 now hold references to `buf_a`.
+        assert_eq!(crate::host::references(&buf_a), refs_a_before + 3);
+
+        let replace = [
+            (h1 as usize, s1, gpu_b, 256),
+            (h2 as usize, s2, gpu_b, 256),
+            (0xDEAD_BEEFusize, 1, gpu_b, 256),
+            (h1 as usize, s1 + 1, gpu_b + 256, 256),
+            (h1 as usize, s1, gpu_b + 512, 256), // interleaved repeat on h1
+        ];
+        let refs_b_before = crate::host::references(&buf_b);
+        constant_slots(&buf_b, &replace);
+        // Replaced `buf_a` handles are retired rather than dropped immediately.
+        assert_eq!(crate::host::references(&buf_b), refs_b_before + 3);
+        let refs_a_after_replace = crate::host::references(&buf_a);
+        assert_eq!(refs_a_after_replace, refs_a_before + 3);
+
+        // Single-heap path again after multi-heap path reuses scratch cleanly.
+        constant_slots(&buf_a, &[(h2 as usize, s2, gpu_a, 256)]);
+        assert_eq!(crate::host::references(&buf_a), refs_a_after_replace + 1);
+        assert_eq!(crate::host::references(&buf_b), refs_b_before + 3);
+
+        host1.release(host1.id(), s1, 2, true);
+        host2.release(host2.id(), s2, 1, true);
         release(h2);
         release(h1);
     }

@@ -233,7 +233,9 @@ const BEHIND_PLACED: &str = "a copy at its place in a list writes what it reads,
 const BETWEEN: u64 = 4 << 20;
 
 /// The most steps of a submission done this way.
-const MOST: usize = 12288;
+/// Raised from 12288 per `readmet3xt-lab/foxhound` commit `6c67166d` (PR #36,
+/// by Dilim0n, GPL-3.0-or-later).
+const MOST: usize = 16384;
 
 /// The most bytes between two places of one host copy read by one copy into
 /// the buffer between (`VICTORY_CARD_STEPS_JOIN`, off when unset or zero).
@@ -628,7 +630,10 @@ fn plan_with(
         Does::Fill { to: false, .. } => Err("a fill of memory the card cannot be given the bytes of"),
         _ => Ok(()),
     };
+    let has_copy = does.iter().any(|d| matches!(d, Does::Copy { .. }));
+    let has_placed = does.iter().any(|d| matches!(d, Does::Placed { .. }));
     let mut taken = vec![false; does.len()];
+    let mut taken_count = 0usize;
     let (mut read, mut written) = (Vec::new(), Vec::new());
     let mut more = Vec::new();
     for (i, d) in does.iter().enumerate() {
@@ -645,31 +650,42 @@ fn plan_with(
         let (mut reads, mut writes) = (Vec::new(), Vec::new());
         for i in std::mem::take(&mut more) {
             takes(&does[i])?;
-            taken[i] = true;
+            if !taken[i] {
+                taken[i] = true;
+                taken_count += 1;
+            }
             if let Some((r, w)) = reads_writes(&does[i]) {
                 if w.0 < w.1 && meet(r, w) {
                     return Err("a copy onto itself");
                 }
-                reads.push(r);
-                writes.push(w);
+                if has_copy || has_placed {
+                    reads.push(r);
+                }
+                if w.0 < w.1 {
+                    writes.push(w);
+                }
             }
         }
-        join_ranges(&mut read, reads);
-        if writes.iter().any(|w| w.0 < w.1) {
+        if !reads.is_empty() {
+            join_ranges(&mut read, reads);
+        }
+        if !writes.is_empty() {
             join_ranges(&mut written, writes);
         }
-        if taken.iter().filter(|t| **t).count() > MOST {
+        if taken_count > MOST {
             return Err("too many steps depend on it");
         }
-        for (i, d) in does.iter().enumerate() {
-            // A fill that cannot be taken is looked at below.
-            if taken[i] || matches!(d, Does::Fill { to: false, .. }) {
-                continue;
-            }
-            if let Some((r, w)) = reads_writes(d)
-                && (touched(&written, r) || touched(&written, w) || touched(&read, w))
-            {
-                more.push(i);
+        if !written.is_empty() || has_copy {
+            for (i, d) in does.iter().enumerate() {
+                // A fill that cannot be taken is looked at below.
+                if taken[i] || matches!(d, Does::Fill { to: false, .. }) {
+                    continue;
+                }
+                if let Some((r, w)) = reads_writes(d)
+                    && (touched(&written, r) || touched(&written, w) || touched(&read, w))
+                {
+                    more.push(i);
+                }
             }
         }
     }
@@ -683,43 +699,63 @@ fn plan_with(
     // A copy at its place in a list comes after what is done in front of all
     // of them: as it should after the steps ahead of it, but not after those
     // behind it that read or write its bytes.
-    for (p, d) in does.iter().enumerate() {
-        if let Does::Placed { dst, src, len } = *d
-            && (touched(&read, (dst, dst + len)) || touched(&written, (dst, dst + len)) || touched(&written, (src, src + len)))
-        {
-            let (to, from) = ((dst, dst + len), (src, src + len));
-            let in_the_way = |i: usize| {
-                !given[i]
-                    && reads_writes(&does[i]).is_some_and(|(r, w)| meet(r, to) || w.0 < w.1 && (meet(w, to) || meet(w, from)))
-            };
-            let found = (p + 1..does.len()).find(|&i| taken[i] && in_the_way(i));
-            *behind = found.map(|i| (p, i));
-            if !by_order || found.is_some() {
-                return Err(BEHIND_PLACED);
+    if has_placed {
+        for (p, d) in does.iter().enumerate() {
+            if let Does::Placed { dst, src, len } = *d
+                && (touched(&read, (dst, dst + len)) || touched(&written, (dst, dst + len)) || touched(&written, (src, src + len)))
+            {
+                let (to, from) = ((dst, dst + len), (src, src + len));
+                let in_the_way = |i: usize| {
+                    !given[i]
+                        && reads_writes(&does[i]).is_some_and(|(r, w)| meet(r, to) || w.0 < w.1 && (meet(w, to) || meet(w, from)))
+                };
+                let found = (p + 1..does.len()).find(|&i| taken[i] && in_the_way(i));
+                *behind = found.map(|i| (p, i));
+                if !by_order || found.is_some() {
+                    return Err(BEHIND_PLACED);
+                }
             }
         }
     }
     let order: Vec<usize> = (0..does.len()).filter(|&i| taken[i] && !given[i]).collect();
     // What stays on the CPU and reads what an earlier taken copy writes
     // would read it too early.
-    let mut behind: Vec<(usize, usize)> = Vec::new();
-    for (i, d) in does.iter().enumerate() {
-        if taken[i] {
-            if let Some((_, w)) = reads_writes(d)
-                && w.0 < w.1
-            {
-                join_ranges(&mut behind, [w]);
+    if !written.is_empty() {
+        let mut behind: Vec<(usize, usize)> = Vec::new();
+        let mut behind_dirty = false;
+        for (i, d) in does.iter().enumerate() {
+            if taken[i] {
+                if let Some((_, w)) = reads_writes(d)
+                    && w.0 < w.1
+                {
+                    behind.push(w);
+                    behind_dirty = true;
+                }
+                continue;
             }
-            continue;
-        }
-        match *d {
-            Does::Read { from, to, .. } if touched(&behind, (from, to)) => {
-                return Err("a texture or expanded vertices read what it writes");
+            match *d {
+                Does::Read { from, to, .. } => {
+                    if behind_dirty {
+                        let pending = std::mem::take(&mut behind);
+                        join_ranges(&mut behind, pending);
+                        behind_dirty = false;
+                    }
+                    if touched(&behind, (from, to)) {
+                        return Err("a texture or expanded vertices read what it writes");
+                    }
+                }
+                Does::Fill { src, len, .. } => {
+                    if behind_dirty {
+                        let pending = std::mem::take(&mut behind);
+                        join_ranges(&mut behind, pending);
+                        behind_dirty = false;
+                    }
+                    if touched(&behind, (src, src + len)) {
+                        return Err("a fill of memory the card cannot be given the bytes of reads what it writes");
+                    }
+                }
+                _ => {}
             }
-            Does::Fill { src, len, .. } if touched(&behind, (src, src + len)) => {
-                return Err("a fill of memory the card cannot be given the bytes of reads what it writes");
-            }
-            _ => {}
         }
     }
     let mut out: Vec<(usize, u32)> = Vec::with_capacity(order.len());
@@ -734,15 +770,24 @@ fn plan_with(
         let mut level = 0;
         // Behind what writes what this reads or writes, and, if this
         // writes, behind what reads it.
-        let ahead: Box<dyn Iterator<Item = usize>> =
-            if writes { Box::new(0..out.len()) } else { Box::new(copies.iter().copied()) };
-        for k in ahead {
-            let (j, at): (usize, u32) = out[k];
-            let Some((jr, jw)) = reads_writes(&does[j]) else {
-                continue;
-            };
-            if at >= level && (meet(jw, r) || meet(jw, w) || meet(jr, w)) {
-                level = at + 1;
+        if writes {
+            for (j, at) in out.iter().copied() {
+                let Some((jr, jw)) = reads_writes(&does[j]) else {
+                    continue;
+                };
+                if at >= level && (meet(jw, r) || meet(jw, w) || meet(jr, w)) {
+                    level = at + 1;
+                }
+            }
+        } else if !copies.is_empty() {
+            for &k in &copies {
+                let (j, at) = out[k];
+                let Some((jr, jw)) = reads_writes(&does[j]) else {
+                    continue;
+                };
+                if at >= level && (meet(jw, r) || meet(jw, w) || meet(jr, w)) {
+                    level = at + 1;
+                }
             }
         }
         if writes {
@@ -1432,15 +1477,50 @@ impl Slots {
     /// the same one, in the steps' order.)
     pub(super) fn write(self) {
         let Slots { ops, between, parts } = self;
+        let ops = &ops;
+        let min_cap = ops.len() / parts.max(1) + 16;
         crate::land::each_view(true, parts, &|part| {
-            for &(heap, index, gpu, len) in &ops {
-                if index as usize / 4 % parts == part {
-                    // (A heap that is gone: nothing can read the slot.)
-                    crate::descriptor::constant_slot(heap, index, &between, gpu, len);
+            flush_slot_batch(&between, min_cap, |batch| {
+                for &(heap, index, gpu, len) in ops {
+                    if index as usize / 4 % parts == part {
+                        // (A heap that is gone: nothing can read the slot.)
+                        batch.push((heap, index, gpu, len));
+                    }
                 }
-            }
+            });
         });
     }
+}
+
+thread_local! {
+    static SLOT_BATCH: std::cell::RefCell<Vec<(usize, u32, u64, u32)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Reuses a per-worker scratch vector to collect and flush one shard's
+/// descriptor-slot updates without per-call heap allocations.
+fn flush_slot_batch(
+    between: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    min_cap: usize,
+    fill: impl FnOnce(&mut Vec<(usize, u32, u64, u32)>),
+) {
+    let mut batch = SLOT_BATCH.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+    batch.clear();
+    if batch.capacity() < min_cap {
+        batch.reserve(min_cap);
+    }
+    fill(&mut batch);
+    crate::descriptor::constant_slots(between, &batch);
+    batch.clear();
+    if batch.capacity() > 16_384 {
+        batch.shrink_to(16_384);
+    }
+    SLOT_BATCH.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.capacity() < batch.capacity() {
+            *slot = batch;
+        }
+    });
 }
 
 impl Taken {
@@ -1581,13 +1661,15 @@ impl Host {
         // in `read_at`: where in the buffer between their bytes are is laid
         // out once all are known ([`lay_out`]), and `Op::at` holds the number
         // until then.
-        let mut places: HashMap<(usize, usize, usize, u32), usize> = HashMap::default();
+        let mut places: HashMap<(usize, usize, usize, u32), usize> =
+            HashMap::with_capacity_and_hasher(chosen.len(), Default::default());
         let mut read_at: Vec<Place> = Vec::new();
         // The host copy each of `read_at` reads.
         let mut read_from: Vec<Arc<Shadow>> = Vec::new();
         // Some 2,800 fills a frame, of a few hundred places: what holds each
         // is looked for once, as long as no copy is added to the writers.
-        let mut held: HashMap<(usize, usize), Arc<Shadow>> = HashMap::default();
+        let mut held: HashMap<(usize, usize), Arc<Shadow>> =
+            HashMap::with_capacity_and_hasher(chosen.len(), Default::default());
         let mut room = HashMap::default();
         for &(i, level) in &chosen {
             let Some(((src, _), (dst, _))) = reads_writes(&does[i]) else {
@@ -1624,7 +1706,7 @@ impl Host {
                         to: dst + len,
                         copy: true,
                     });
-                    held.clear();
+                    held.retain(|&(s, l), _| !(s < dst + len && dst < s + l));
                     To::Copy(to, dst)
                 }
                 _ => match fill_to(runs, steps[i]) {
@@ -1788,15 +1870,19 @@ impl Host {
             // (11,000 slots a frame in a street, two descriptors each: on
             // several threads, a slot always on the same one, in the steps'
             // order.)
+            let ops = &ops;
+            let min_cap = ops.len() / parts.max(1) + 16;
             crate::land::each_under(parts, &|part| {
-                for op in &ops {
-                    if let To::Slot(heap, index) = &op.to
-                        && *index as usize / 4 % parts == part
-                    {
-                        // (A heap that is gone: nothing can read the slot.)
-                        crate::descriptor::constant_slot(*heap, *index, &own.between, gpu + op.at, op.len as u32);
+                flush_slot_batch(&own.between, min_cap, |batch| {
+                    for op in ops {
+                        if let To::Slot(heap, index) = &op.to
+                            && *index as usize / 4 % parts == part
+                        {
+                            // (A heap that is gone: nothing can read the slot.)
+                            batch.push((*heap, *index, gpu + op.at, op.len as u32));
+                        }
                     }
-                }
+                });
             });
             None
         };
@@ -2409,6 +2495,33 @@ mod tests {
         assert!(plan(&[copy(1000, 1050, 100, true)], 2, true, &mut None).is_err());
         assert!(plan(&[taken], 1, true, &mut None).is_err());
         assert!(plan(&[fill(1000, 4, true), copy(1000, 5000, 100, false)], 1, true, &mut None).is_err());
+    }
+
+    #[test]
+    fn plan_handles_fill_only_lazy_behind_coalescing_and_served_placed() {
+        // Fill-only submission (no Copy, no Placed): fast path without range joins.
+        let fills = [fill(0x1000, 64, true), fill(0x2000, 64, false), fill(0x3000, 128, true)];
+        assert_eq!(planned(&fills), [(0, 0), (2, 0)]);
+
+        // Multiple copies coalesced lazily into `behind` before a subsequent CPU Read.
+        let ok_reads_before_copy = [
+            Does::Read { from: 0x1000, to: 0x1010, asked: false },
+            copy(0x1000, 0x5000, 0x40, true),
+            copy(0x2000, 0x6000, 0x40, true),
+        ];
+        assert_eq!(planned(&ok_reads_before_copy), [(1, 0), (2, 0)]);
+
+        let fail_read_after_second_copy = [
+            copy(0x1000, 0x5000, 0x40, true),
+            copy(0x2000, 0x6000, 0x40, true),
+            Does::Read { from: 0x2010, to: 0x2020, asked: false },
+        ];
+        assert!(plan(&fail_read_after_second_copy, 2, true, &mut None).is_err());
+
+        // `Placed` + served fill beside an unserved copy in the same plan.
+        let placed = Does::Placed { dst: 0x4000, src: 0x9000, len: 0x100 };
+        let mix = [placed, fill(0x4020, 0x40, true), copy(0x7000, 0x8000, 0x40, true)];
+        assert_eq!(serving(&mix), Ok((vec![(2, 0)], vec![(1, 0)])));
     }
 
     #[test]
