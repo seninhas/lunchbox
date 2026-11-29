@@ -17,8 +17,9 @@ pub(crate) fn memory_status() -> Option<MEMORYSTATUSEX> {
 
 /// What is left to commit, as the layer's decisions count it: what is left
 /// under the system's commit limit now, plus what its pagefiles may still
-/// grow by ([`commit_growth`]).
-fn available_commit(status: &MEMORYSTATUSEX) -> u64 {
+/// grow by ([`commit_growth`]). The memory guard (`crate::memguard`) counts
+/// the same.
+pub(crate) fn available_commit(status: &MEMORYSTATUSEX) -> u64 {
     status.ullAvailPageFile.saturating_add(commit_growth(status))
 }
 
@@ -259,6 +260,11 @@ pub(crate) fn allow_staging_growth(bake: bool) -> bool {
 pub(crate) fn limited_host_ram() -> bool {
     static LIMITED: OnceLock<bool> = OnceLock::new();
     *LIMITED.get_or_init(|| memory_status().is_some_and(|s| s.ullTotalPhys <= 32 * GIB))
+}
+
+pub(crate) fn tight_host_ram() -> bool {
+    static TIGHT: OnceLock<bool> = OnceLock::new();
+    *TIGHT.get_or_init(|| memory_status().is_some_and(|s| s.ullTotalPhys <= 16 * GIB))
 }
 
 /// PCs with under 24 GiB of RAM. Windows lets a card share at most half the
