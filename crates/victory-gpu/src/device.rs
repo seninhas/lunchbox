@@ -665,6 +665,66 @@ fn dump_description(slot: usize, calls: u32, desc: *const u8) {
     let _ = std::fs::write(dir.join(format!("{slot:#x}-{calls:05}.bin")), file);
 }
 
+/// With `VICTORY_DECODE_1C8=1` (diagnostics builds): what the render state
+/// decoder (`crate::loose_state`) makes of a 0x1c8 description's
+/// register header, logged for the first 16 calls and every power of two
+/// after, with a running count of the reasons it gives for state D3D12 has
+/// no counterpart for. Nothing is made from it; the call fails as before.
+///
+/// The description's words (lobomfz, VIctory-xmem 109cdb56): 0 the root
+/// signature, 1 and 2 the header, then code and metadata pairs for the
+/// pixel shader (words 5 to 8), the vertex shader (9 to 12) and a primitive
+/// shader (13 to 16), whose header has its state 0x54 bytes later.
+#[cfg(all(windows, feature = "diagnostics"))]
+fn decode_graphics_state(calls: u32, desc: *const u8) {
+    use std::sync::{Mutex, OnceLock};
+    use crate::loose_state::{Kind, Unmapped, decode};
+    static ON: OnceLock<bool> = OnceLock::new();
+    static TALLY: Mutex<Option<std::collections::BTreeMap<Unmapped, u32>>> = Mutex::new(None);
+    static DECODED: [std::sync::atomic::AtomicU32; 3] = [const { std::sync::atomic::AtomicU32::new(0) }; 3];
+    if !*ON.get_or_init(|| crate::switch::on("VICTORY_DECODE_1C8")) || desc.is_null() {
+        return;
+    }
+    let mut d = [0u8; 0x88];
+    if !crate::host::read_into(desc, &mut d) {
+        return;
+    }
+    let w = |i: usize| u64::from_le_bytes(d[8 * i..8 * i + 8].try_into().unwrap_or_default());
+    let (at, len) = (w(1), w(2));
+    let kind = if w(13) != 0 && w(14) != 0 { Kind::Primitive } else { Kind::Vertex };
+    let mut header = vec![0u8; len.min(0x400) as usize];
+    if at == 0 || header.is_empty() || !crate::host::read_into(at as *const u8, &mut header) {
+        return;
+    }
+    use std::sync::atomic::Ordering::Relaxed;
+    let Some(state) = decode(&header, kind) else {
+        DECODED[2].fetch_add(1, Relaxed);
+        tracing::info!(call = calls, len, ?kind, "0x1c8 decode: header too short for the render state");
+        return;
+    };
+    DECODED[usize::from(!state.unmapped.is_empty())].fetch_add(1, Relaxed);
+    let tally = {
+        let mut tally = TALLY.lock().unwrap_or_else(|e| e.into_inner());
+        let tally = tally.get_or_insert_with(Default::default);
+        for &u in &state.unmapped {
+            *tally.entry(u).or_insert(0) += 1;
+        }
+        format!("{tally:?}")
+    };
+    if calls <= 16 || calls.is_power_of_two() {
+        tracing::info!(
+            call = calls,
+            len,
+            mapped = DECODED[0].load(Relaxed),
+            unmapped = DECODED[1].load(Relaxed),
+            short = DECODED[2].load(Relaxed),
+            reasons = %tally,
+            "0x1c8 decode: {}",
+            state.summary()
+        );
+    }
+}
+
 /// Device methods 0x1c8 `DeserializeGraphicsPipelineStateX` and 0x218
 /// `DeserializeComputePipelineStateX` (`SLOT`; the console's device method
 /// table). The title calls both (title+0x2477578 and title+0x24800d5) to
@@ -718,6 +778,10 @@ pub(crate) extern "system" fn unknown_pipeline<const SLOT: usize>(
             desc,
             if compute { 1 } else { 7 },
         );
+    }
+    #[cfg(all(windows, feature = "diagnostics"))]
+    if SLOT == 0x1c8 {
+        decode_graphics_state(calls, desc);
     }
     let make = SLOT == 0x218
         && *MAKE.get_or_init(|| std::env::var("VICTORY_LOOSE_PIPELINES").as_deref() == Ok("1"));
