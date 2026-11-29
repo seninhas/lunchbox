@@ -7046,15 +7046,22 @@ impl Host {
                         crate::shadow::CARD_STATS[1].fetch_add(ranges.len() as u64, Ordering::Relaxed);
                         #[cfg(feature = "diagnostics")]
                         traffic::moved(traffic::UP, shadow.span(), ranges.iter().copied());
-                        if own.is_none() && before.is_some() && !ranges.is_empty() {
+                        if own.is_none() && !ranges.is_empty() {
                             let raw = shadow.buffer.as_raw();
                             if !transitioned.contains(&raw) {
                                 transitioned.push(raw);
-                                sent.push(transition(
-                                    &shadow.buffer,
-                                    D3D12_RESOURCE_STATE_COPY_DEST,
-                                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                                ));
+                                // With a "before" the pass below reads it;
+                                // without, nothing here does: back to the
+                                // common state, so that the title's lists in
+                                // the same submission promote it to what they
+                                // read it as (left in COPY_DEST, the debug
+                                // layer flagged their root views and copies).
+                                let after = if before.is_some() {
+                                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                                } else {
+                                    D3D12_RESOURCE_STATE_COMMON
+                                };
+                                sent.push(transition(&shadow.buffer, D3D12_RESOURCE_STATE_COPY_DEST, after));
                             }
                         }
                     }

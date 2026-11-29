@@ -609,6 +609,18 @@ impl Own {
                 && (!copy.runs.is_empty() || copy.pairs.1 > 0)
             {
                 last.push(transition(&shadow.buffer, was, read));
+            } else if let Some(was) = state
+                && !hashed
+                && (!copy.runs.is_empty() || copy.pairs.1 > 0)
+            {
+                // Without a "before" no pass reads it here: back to the
+                // common state, from which the title's lists after this one in
+                // the same submission promote it to what they read it as. Left
+                // in COPY_DEST, those lists read it as a root view or a copy's
+                // source in the wrong state (the debug layer: 190,000 times in
+                // eight minutes, "Resource state (0x400 ...) is invalid for
+                // use as a root shader resource / source buffer").
+                last.push(transition(&shadow.buffer, was, D3D12_RESOURCE_STATE_COMMON));
             }
         }
         // SAFETY: the caller's; live objects.
