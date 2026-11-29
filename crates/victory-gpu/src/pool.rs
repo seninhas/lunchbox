@@ -240,10 +240,24 @@ impl Ranges {
 
     /// The lowest place for `len` bytes at a multiple of `align`.
     fn take(&mut self, len: u64, align: u64) -> Option<u64> {
-        let (start, size, at) = self.0.iter().find_map(|(&start, &size)| {
-            let at = start.next_multiple_of(align);
-            (at + len <= start + size).then_some((start, size, at))
-        })?;
+        let (start, size) = self.0.iter().map(|(&start, &size)| (start, size)).find(|&(start, size)| fits(start, size, len, align))?;
+        Some(self.take_in(start, size, len, align))
+    }
+
+    /// The smallest free range `len` bytes at a multiple of `align` fit in
+    /// (the lowest of equal ones): its start and length ([`best_fit`]).
+    fn best(&self, len: u64, align: u64) -> Option<(u64, u64)> {
+        self.0
+            .iter()
+            .map(|(&start, &size)| (start, size))
+            .filter(|&(start, size)| fits(start, size, len, align))
+            .min_by_key(|&(start, size)| (size, start))
+    }
+
+    /// Takes `len` bytes at the lowest multiple of `align` in the free range
+    /// at `start` of `size` bytes, which they fit in.
+    fn take_in(&mut self, start: u64, size: u64, len: u64, align: u64) -> u64 {
+        let at = start.next_multiple_of(align);
         self.0.remove(&start);
         if at > start {
             self.0.insert(start, at - start);
@@ -251,7 +265,7 @@ impl Ranges {
         if at + len < start + size {
             self.0.insert(at + len, start + size - at - len);
         }
-        Some(at)
+        at
     }
 
     fn give(&mut self, mut start: u64, mut len: u64) {
@@ -270,6 +284,12 @@ impl Ranges {
     fn whole(&self, size: u64) -> bool {
         self.0.get(&0) == Some(&size)
     }
+}
+
+/// Whether `len` bytes at a multiple of `align` fit in the free range at
+/// `start` of `size` bytes.
+fn fits(start: u64, size: u64, len: u64, align: u64) -> bool {
+    start.next_multiple_of(align) + len <= start + size
 }
 
 /// A part of a block.
@@ -374,6 +394,27 @@ impl<B: Clone> Pool<B> {
             return None;
         }
         self.rested(now);
+        if best_fit() {
+            // The smallest free range that holds the piece, in any ripe
+            // block; of equal ones, the fullest block's.
+            let best = self
+                .blocks
+                .iter()
+                .enumerate()
+                .filter_map(|(i, b)| {
+                    let block = b.as_ref().filter(|b| ripe.is(b))?;
+                    let (start, size) = block.free.best(len, align)?;
+                    Some((size, std::cmp::Reverse(block.held), i, start))
+                })
+                .min();
+            if let Some((size, _, i, start)) = best
+                && let Some(block) = self.blocks[i].as_mut()
+            {
+                let at = block.free.take_in(start, size, len, align);
+                self.free_bytes -= len;
+                return Some(Some((i, at)));
+            }
+        }
         let mut found = None;
         // The fullest block with room first ([`fullest_first`]), else the
         // first one with room.
@@ -551,6 +592,21 @@ impl<B: Clone> Pool<B> {
 fn fullest_first() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_FULLEST").is_none_or(|v| v != "0"))
+}
+
+/// Whether a piece is cut from the smallest free range that holds it, in
+/// whichever block (`VICTORY_POOL_FIT=best`; off by default: the fullest
+/// block's lowest place, [`fullest_first`]). Best fit is what a TLSF or a
+/// size-ordered tree gives. `tools/pool-fit-sim.py` replayed the pool's
+/// rules with synthetic textures (docs/research/allocators.md): where
+/// textures go one at a time best fit held 1.10 blocks a block of bytes
+/// alive against 1.20; where they go in groups, 1.13 against 1.14; mixed,
+/// the same. Off until a run's `VICTORY_POOL_STATS=1` lines say it holds
+/// fewer blocks in the title; if neither range fits, the fullest-first
+/// search runs as before.
+fn best_fit() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_FIT").is_some_and(|v| v == "best"))
 }
 
 /// A pool's blocks at one moment: how many there are and how many of them
@@ -1576,6 +1632,36 @@ mod tests {
         r.give(0, 100);
         assert!(!r.whole(1024));
         r.give(100, 28);
+        assert!(r.whole(1024));
+    }
+
+    /// Best fit takes the smallest free range the piece fits in at its
+    /// alignment, not the lowest, and leaves the larger ranges whole.
+    #[test]
+    fn best_fit_takes_the_smallest_range_that_holds_the_piece() {
+        let mut r = Ranges::new(1024);
+        // Free: [0, 300), [400, 500), [600, 1024) after these.
+        assert_eq!(r.take(100, 1), Some(0));
+        assert_eq!(r.take(300, 1), Some(100));
+        assert_eq!(r.take(100, 1), Some(400));
+        assert_eq!(r.take(100, 1), Some(500));
+        r.give(0, 100);
+        r.give(100, 200);
+        r.give(400, 100);
+        assert_eq!(r.best(100, 1), Some((400, 100)), "the exact hole, not the lowest");
+        assert_eq!(r.best(301, 1), Some((600, 424)));
+        assert_eq!(r.best(500, 1), None);
+        // Alignment counts: at a multiple of 256 the exact hole at 400 does
+        // not hold 100 bytes, and the next smallest range does.
+        assert_eq!(r.best(100, 256), Some((0, 300)));
+        let (start, size) = r.best(100, 1).unwrap();
+        assert_eq!(r.take_in(start, size, 100, 1), 400);
+        assert_eq!(r.take_in(600, 424, 100, 256), 768);
+        // What is left joins again when given back.
+        r.give(400, 100);
+        r.give(768, 100);
+        r.give(300, 100);
+        r.give(500, 100);
         assert!(r.whole(1024));
     }
 

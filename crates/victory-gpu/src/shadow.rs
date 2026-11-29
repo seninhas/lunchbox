@@ -7886,15 +7886,39 @@ const WINDOW: u64 = 4 << 20;
 /// window ends nearer to what is read. An ask without a length keeps the
 /// 4 MiB grid whatever is set: a root view reads from its address to its
 /// window's end ([`reach`] past the cell), and mesh streams bound that way reach megabytes.
-/// shortcut: the default stays 4 MiB until a run with the memory line's
-/// window counts has shown what the finer grids give; the same memory
-/// asked for with different ranges then lies in more than one window.
+///
+/// Unset, the grid is 1 MiB on a PC of 32 GiB of RAM or less
+/// ([`crate::residency::limited_host_ram`]) and 4 MiB above. Measured with
+/// tails ([`tails`]) on an RTX 5060 Laptop with 16 GB of RAM, Series S
+/// (`scripts/play-foxhound.ps1`, which set both there): the windows 3,400
+/// -> 2,598 MB, the card's share of the PC's memory 6.0 -> 5.2 GB, the
+/// slowest tenth of seconds 3.7 -> 11.9 fps, the median 14.0 -> 14.4.
+/// `victory play` set neither, and a 32 GB PC (RTX 5070 Ti, 2026-11-29)
+/// ran out of commit with the windows on the 4 MiB grid. A window is the
+/// PC's memory and commit charge alike, so on such a PC the bytes it holds
+/// past what is read are what runs out first. `VICTORY_WINDOW_KB=4096`
+/// restores the 4 MiB grid.
+/// shortcut: above 32 GiB the default stays 4 MiB; the same memory asked
+/// for with different ranges lies in more than one window on a finer grid,
+/// and no run there has shown which is less.
 fn window() -> u64 {
     static GRID: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *GRID.get_or_init(|| {
         let kb = std::env::var("VICTORY_WINDOW_KB").ok().and_then(|v| v.trim().parse::<u64>().ok());
-        grid(kb)
+        grid_for(kb, crate::residency::limited_host_ram())
     })
+}
+
+/// The grid on a PC of limited RAM when `VICTORY_WINDOW_KB` is unset.
+const LIMITED_GRID: u64 = 1 << 20;
+
+/// [`grid`] for a setting, or when unset the grid a PC of `limited` RAM
+/// takes ([`window`]).
+fn grid_for(kb: Option<u64>, limited: bool) -> u64 {
+    match kb {
+        None if limited => LIMITED_GRID,
+        _ => grid(kb),
+    }
 }
 
 /// The window grid in bytes for a setting in KiB: a power of two from
@@ -7983,7 +8007,10 @@ fn window_of(address: u64, end: u64, grid: u64) -> (u64, u64) {
 /// window is the cell's tail from the ask's step on ([`TAIL_STEP`]); an ask
 /// lower in the cell later makes a longer tail, which every ask from then
 /// on takes, and the shorter one goes when nothing holds it any more.
-/// shortcut: off unless `VICTORY_WINDOW_TAILS=1`. A longer tail is another
+/// shortcut: `VICTORY_WINDOW_TAILS=1` turns it on and `0` off; unset, it is
+/// on where the grid is finer than 4 MiB by default ([`window`]: a PC of
+/// 32 GiB of RAM or less), as `scripts/play-foxhound.ps1` set both on 16 GB
+/// PCs, and off elsewhere. A longer tail is another
 /// host buffer than the shorter one: what was bound to the shorter stays
 /// right only because every list brings up to date the copy it bound
 /// (`draw.rs` keeps a root view's copy with its slot). It pays only
@@ -7992,7 +8019,19 @@ fn window_of(address: u64, end: u64, grid: u64) -> (u64, u64) {
 /// tail is that.
 fn tails() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOW_TAILS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        let asked = std::env::var_os("VICTORY_WINDOW_TAILS").map(|v| v == "1");
+        let kb_set = std::env::var_os("VICTORY_WINDOW_KB").is_some();
+        tails_for(asked, kb_set, window())
+    })
+}
+
+/// [`tails`] for a setting (`Some(true)` for `1`, `Some(false)` for any
+/// other value), whether `VICTORY_WINDOW_KB` was given, and the grid: unset,
+/// on only where the grid became finer by default. A grid the user set
+/// keeps tails off unless asked for, as before.
+fn tails_for(asked: Option<bool>, kb_set: bool, grid: u64) -> bool {
+    asked.unwrap_or(!kb_set && grid < WINDOW)
 }
 
 /// Tails begin on multiples of this. A longer tail is a new host buffer,
@@ -9171,8 +9210,8 @@ mod gpu_readonly_tests {
 #[cfg(test)]
 mod window_tests {
     use super::{
-        GROW_STEP, WINDOW, chained, cover, default_card_limits_mb, grid, grow_reach, grown_extent, holder, holding_in,
-        longest_tail, named_window, overlap, reach_of, resolve_card_limits, tail_of, trim, unsized_window,
+        GROW_STEP, WINDOW, chained, cover, default_card_limits_mb, grid, grid_for, grow_reach, grown_extent, holder, holding_in,
+        longest_tail, named_window, overlap, reach_of, resolve_card_limits, tail_of, tails_for, trim, unsized_window,
         window_of,
     };
     use std::collections::BTreeMap;
@@ -9558,6 +9597,26 @@ mod window_tests {
         for bad in [0, 32, 100, 1000, 8192] {
             assert_eq!(grid(Some(bad)), WINDOW, "{bad}");
         }
+    }
+
+    /// Unset, a PC of 32 GiB of RAM or less takes the 1 MiB grid and
+    /// tails; a setting decides either way, and a larger PC keeps 4 MiB.
+    #[test]
+    fn limited_ram_cuts_windows_finer_unless_told_otherwise() {
+        assert_eq!(grid_for(None, true), 1 << 20);
+        assert_eq!(grid_for(None, false), WINDOW);
+        assert_eq!(grid_for(Some(4096), true), WINDOW);
+        assert_eq!(grid_for(Some(256), true), 256 << 10);
+        assert_eq!(grid_for(Some(1000), true), WINDOW, "a bad setting is the 4 MiB grid, as before");
+        assert_eq!(grid_for(Some(256), false), 256 << 10);
+        // Tails follow a grid made finer by default.
+        assert!(tails_for(None, false, grid_for(None, true)));
+        assert!(!tails_for(None, false, grid_for(None, false)));
+        // A grid set by hand keeps tails as asked, off when not asked.
+        assert!(!tails_for(None, true, 1 << 20));
+        assert!(tails_for(Some(true), true, 1 << 20));
+        assert!(!tails_for(Some(false), false, 1 << 20));
+        assert!(tails_for(Some(true), false, WINDOW));
     }
 
     /// A window holds its ask and is cut on the grid; on the default grid
