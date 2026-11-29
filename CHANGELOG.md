@@ -27,19 +27,23 @@ DLSS Quality, launched with `Play-MyRig.cmd`.
     Run B was on 4b0fd6a and run F on e5d3fa3 plus #9, so not all of the gain comes from
     this switch.
   - **In game:** yes. Run F was called a notable improvement. Watch foliage for flicker.
-- **#10 Card-memory copies no longer left in COPY_DEST** (`host.rs`, `host/send.rs`).
-  - **Problem:** the prelude list that refreshes host copies in card memory left
-    `shadow.buffer` in COPY_DEST whenever no hash pass read it.
-  - **Evidence:** in run E the debug layer logged 114,684 "invalid for use as a root
-    shader resource" messages and 74,840 "invalid for use as a source buffer" messages.
-  - **Fix:** the buffer now goes to COMMON, from which the game's lists promote it.
-  - **In game:** not yet.
+- **#10 Card-memory copies no longer left in COPY_DEST** (`host.rs`, `host/send.rs`). **Draft:
+  did not fix it.**
+  - **Problem:** the debug layer logged 0x400 (COPY_DEST) errors: about 190,000 in run E,
+    as root shader resource and copy source.
+  - **Fix tried:** move the prelude's `shadow.buffer` to COMMON when no hash pass reads it.
+  - **Evidence:** run G still had 127,392 such errors in 301 s, against 189,524 in 338 s in
+    run E, the same rate within noise. Of those, 70,855 are "promoted from COMMON state",
+    meaning a copy and then a root SRV read in the same list with no barrier between, and
+    56,537 are "assumed at first use". So the cross-list prelude case isn't the source.
+    The real fix is a barrier between a copy and a root-view read within one list.
 - **#9 Depth texture asked for its state at every draw** (`draw.rs`).
   - **Problem:** a cached `last_depth_state` skipped the transition after something else
     had moved the depth texture to a shader-read state.
   - **Evidence:** 1,061,665 "Resource state (0xC0) is invalid for use as a depth-read"
     messages in run D.
-  - **In game:** yes. Run E had **0** of these messages.
+  - **In game:** yes. Run E had **0** of these messages, and run G had 20 depth-related
+    `DrawInstanced` errors against 1.06 million before.
 - **#8 Finer windows over title memory on 32 GB PCs, and opt-in best fit for the texture
   pool** (`shadow.rs`, `pool.rs`, `docs/research/allocators.md`).
   - **Fix:** `VICTORY_WINDOW_KB=1024` and `VICTORY_WINDOW_TAILS=1` become the default at
