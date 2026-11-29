@@ -138,42 +138,80 @@ pub(crate) fn evict_on() -> bool {
     })
 }
 
-/// Slots picked by index that slot eviction put back to null, by index,
-/// with the heaps (addresses) they are of.
-static EVICTED: std::sync::Mutex<std::collections::BTreeMap<u32, Vec<usize>>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
-static EVICTED_ANY: AtomicBool = AtomicBool::new(false);
+/// The title heap address can be reused while a drained wake is in flight.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct SampledHeap {
+    pub(crate) at: usize,
+    pub(crate) id: u64,
+}
 
-/// Slots woken during [`consume_readback`], drained by [`wake_pending`] after
-/// `Host::present_planes` releases `self.presenter`'s lock.
-static PENDING_AGAIN: std::sync::Mutex<Vec<(usize, u32)>> = std::sync::Mutex::new(Vec::new());
+#[derive(Default)]
+struct Wakes {
+    evicted: std::collections::BTreeMap<u32, Vec<SampledHeap>>,
+    pending: Vec<(SampledHeap, u32)>,
+}
+
+impl Wakes {
+    fn note(&mut self, heap: SampledHeap, index: u32) -> bool {
+        let heaps = self.evicted.entry(index).or_default();
+        if heaps.contains(&heap) {
+            return false;
+        }
+        heaps.push(heap);
+        true
+    }
+
+    fn mark(&mut self, index: u32) {
+        if let Some(heaps) = self.evicted.remove(&index) {
+            self.pending.extend(heaps.into_iter().map(|heap| (heap, index)));
+        }
+    }
+
+    fn retire(&mut self, heap: SampledHeap) {
+        self.evicted.retain(|_, heaps| {
+            heaps.retain(|&h| h != heap);
+            !heaps.is_empty()
+        });
+        self.pending.retain(|&(h, _)| h != heap);
+    }
+}
+
+static WAKES: std::sync::Mutex<Wakes> = std::sync::Mutex::new(Wakes {
+    evicted: std::collections::BTreeMap::new(),
+    pending: Vec::new(),
+});
+static EVICTED_ANY: AtomicBool = AtomicBool::new(false);
 static PENDING_AGAIN_ANY: AtomicBool = AtomicBool::new(false);
 
-/// Slots of [`EVICTED`] noted, and queued again when a shader read them.
+/// Evicted slots noted, and queued again when a shader read them.
 pub(crate) static AGAIN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-/// Slot `index` of heap `heap`, picked by index, was put back to null by
-/// slot eviction: the next mark of it queues it again.
-pub(crate) fn evicted(heap: usize, index: u32) {
-    let mut e = EVICTED.lock().unwrap_or_else(|e| e.into_inner());
-    let heaps = e.entry(index).or_default();
-    if !heaps.contains(&heap) {
-        heaps.push(heap);
+pub(crate) fn evicted(heap: SampledHeap, index: u32) {
+    let mut wakes = WAKES.lock().unwrap_or_else(|e| e.into_inner());
+    if wakes.note(heap, index) {
         EVICTED_ANY.store(true, Relaxed);
         AGAIN[0].fetch_add(1, Relaxed);
     }
 }
 
-/// Re-queues slots woken by the last readback, called after `Host::presenter`
-/// lock is released so `crate::descriptor::sampled_again` never nests under it.
+pub(crate) fn retire(heap: SampledHeap) {
+    let mut wakes = WAKES.lock().unwrap_or_else(|e| e.into_inner());
+    wakes.retire(heap);
+    EVICTED_ANY.store(!wakes.evicted.is_empty(), Relaxed);
+    PENDING_AGAIN_ANY.store(!wakes.pending.is_empty(), Relaxed);
+}
+
+/// Drain before taking the heap registry lock. Delivery checks the host ID under the
+/// registry lock because a heap can retire after the batch leaves WAKES.
 pub(crate) fn wake_pending() {
     if !PENDING_AGAIN_ANY.swap(false, Relaxed) {
         return;
     }
-    let pending = std::mem::take(&mut *PENDING_AGAIN.lock().unwrap_or_else(|e| e.into_inner()));
+    let pending = std::mem::take(&mut WAKES.lock().unwrap_or_else(|e| e.into_inner()).pending);
     for (heap, index) in pending {
-        crate::descriptor::sampled_again(heap, index);
-        AGAIN[1].fetch_add(1, Relaxed);
+        if crate::descriptor::sampled_again(heap, index) {
+            AGAIN[1].fetch_add(1, Relaxed);
+        }
     }
 }
 
@@ -249,7 +287,7 @@ pub(crate) fn sent(fence: u64, frame: u64) {
 }
 
 /// Scans the cached system-RAM readback buffer, records `frame` for every
-/// marked slot, and queues any evicted slots into [`PENDING_AGAIN`].
+/// marked slot, and queues any evicted slots for [`wake_pending`].
 fn consume_readback(m: &Marks, frame: u64) {
     let stamp = (frame as u32).max(1);
     let mut marked = 0u64;
@@ -274,30 +312,19 @@ fn consume_readback(m: &Marks, frame: u64) {
         }
     }
     if !again.is_empty() {
-        let back: Vec<(u32, Vec<usize>)> = {
-            let mut e = EVICTED.lock().unwrap_or_else(|e| e.into_inner());
-            let found = again.iter().filter_map(|&i| Some((i, e.remove(&i)?))).collect();
-            if e.is_empty() {
-                EVICTED_ANY.store(false, Relaxed);
-            }
-            found
-        };
-        if !back.is_empty() {
-            let mut pending = PENDING_AGAIN.lock().unwrap_or_else(|e| e.into_inner());
-            for (index, heaps) in back {
-                for heap in heaps {
-                    pending.push((heap, index));
-                }
-            }
-            PENDING_AGAIN_ANY.store(true, Relaxed);
+        let mut wakes = WAKES.lock().unwrap_or_else(|e| e.into_inner());
+        for index in again {
+            wakes.mark(index);
         }
+        EVICTED_ANY.store(!wakes.evicted.is_empty(), Relaxed);
+        PENDING_AGAIN_ANY.store(!wakes.pending.is_empty(), Relaxed);
     }
     let now = crate::host::now_ms();
     if now >= LAST_LOG_MS.load(Relaxed) + 5000 {
         LAST_LOG_MS.store(now, Relaxed);
         let [blocked, cold, bytes] = COLD.each_ref().map(|c| c.load(Relaxed));
         let [noted, queued] = AGAIN.each_ref().map(|c| c.load(Relaxed));
-        let waiting = EVICTED.lock().unwrap_or_else(|e| e.into_inner()).len();
+        let waiting = WAKES.lock().unwrap_or_else(|e| e.into_inner()).evicted.len();
         tracing::info!(
             "texture slots shaders sampled (VICTORY_SAMPLED_MARKS=1, VRAM): {marked} marked over the last {SWEEP_EVERY} frames; \
              slot eviction's last pass: of {blocked} textures shown by a slot shaders pick by index, \
@@ -343,6 +370,34 @@ fn seen_since(stamp: u32, cutoff: u64) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn retired_sampled_heap_cannot_wake_its_replacement() {
+        use super::{SampledHeap, Wakes};
+
+        let old = SampledHeap { at: 0x1000, id: 1 };
+        let replacement = SampledHeap { at: old.at, id: 2 };
+        let mut wakes = Wakes::default();
+        wakes.note(old, 7);
+        wakes.mark(7);
+        let in_flight = std::mem::take(&mut wakes.pending);
+        wakes.note(old, 8);
+        wakes.mark(8);
+        wakes.note(old, 9);
+        wakes.retire(old);
+        assert!(wakes.evicted.is_empty() && wakes.pending.is_empty());
+
+        assert!(wakes.note(replacement, 7));
+        assert!(!wakes.note(replacement, 7));
+        wakes.mark(7);
+        wakes.mark(7);
+        let mut delivered = Vec::new();
+        for (owner, index) in in_flight.into_iter().chain(wakes.pending) {
+            assert_eq!(owner.at, replacement.at);
+            crate::descriptor::deliver_sampled(owner, replacement.id, || delivered.push((owner, index)));
+        }
+        assert_eq!(delivered, [(replacement, 7)]);
+    }
+
     #[test]
     fn the_used_words_cover_the_heap_in_whole_parts() {
         use super::{PARTS, SAMPLED_MARKS, used_words_for};
