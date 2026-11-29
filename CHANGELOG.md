@@ -69,7 +69,9 @@ stable 10 s after the boat. Play-MyRig now sets `VICTORY_STAND_IN_ALPHA=0` by it
 ### Open
 
 - **#23 Card copies of title buffers put back in COMMON after a copy** (`host/place.rs`).
-  **Unverified until a run confirms it.**
+  - **Run T:** COPY_DEST errors went from 203,397 to 0, with no hang and a clean close.
+    It left about 7,200 new mismatches on the same buffers, fixed below and not yet
+    rerun.
   - **Problem:** run S traced all 203,397 debug-layer COPY_DEST errors to "title buffer ...
     on the card": 121,848 at a root shader-resource read and 81,549 at a copy that reads
     the buffer, later in the same list than a copy that wrote it.
@@ -81,8 +83,13 @@ stable 10 s after the boat. Play-MyRig now sets `VICTORY_STAND_IN_ALPHA=0` by it
     so later reads promote it again. When the source is the same buffer, it also goes
     from COPY_SOURCE to COPY_DEST between its two copies. The global barriers stay as
     they were, and the narrowed path is unchanged. `VICTORY_PLACE_COMMON=0` turns it off.
-  - **What to check:** the COPY_DEST error count with `VICTORY_D3D12_DEBUG=1`, plus no
-    hang at the plane or the montage and that victory.exe still closes.
+  - **Follow-up:** run T showed 7,245 copies into a buffer the debug layer held promoted
+    to COPY_SOURCE by an earlier read in the same list, and 7,233 transitions that took
+    it for COPY_DEST. The list now notes the card copies its own copies read. A copy
+    into one of those goes behind a COPY_SOURCE to COPY_DEST transition first.
+  - **What to check:** the debug layer's error count with `VICTORY_D3D12_DEBUG=1` (0
+    COPY_DEST, and none of the 0x800 COPY_SOURCE mismatches), plus no hang and a clean
+    close.
 
 ### Not merged
 
