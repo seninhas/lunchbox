@@ -2884,6 +2884,13 @@ mod tests {
         let context = std::ptr::from_ref(own).cast_mut().cast();
         assert_eq!(XTaskQueueSubmitDelayedCallback(q, WORK, 0, context, Some(terminates)), S_OK);
         done_rx.recv_timeout(LONG).expect("the termination never completed");
+        // The termination callback runs on another thread and signals before
+        // the terminating callback goes on to note its return: wait for that
+        // note too, instead of reading the list the moment the signal comes.
+        let until = std::time::Instant::now() + LONG;
+        while lock(&own.events).len() < 2 && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         assert_eq!(*lock(&own.events), ["terminated", "returned"]);
         XTaskQueueCloseHandle(q);
     }
