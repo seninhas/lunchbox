@@ -23,6 +23,21 @@ Ported from upstream and its forks. Each PR sits on main on its own.
   `procmem.rs`; upstream #2877). `VICTORY_PROCESS_MEMORY=1` turns the walk back on.
 - **#16 card_steps speedups** (`host/card_steps.rs`, `descriptor.rs`; upstream #2812 from
   foxhound PR #36). Pruned dependency scans and batched constant slot writes.
+  - **Run P** (#14 to #16 together, `claude/run-p-88xwlx`): stable, median 27.1 fps,
+    slowest 5% at 20.5, no hang. People in the montage are textured now; the bushes and
+    trees around the motel sign are still white shards. The texture room was full in 16%
+    of checks.
+- **#17 Stand-in alpha for textures not there yet** (`descriptor/host.rs`).
+  - **Problem:** a texture with no host copy yet (the room full, or its first upload
+    still running) is shown as a 1x1 gray stand-in at half alpha. An alpha-tested leaf
+    passes its test at half, so it is drawn as a flat gray card that the sun makes white.
+  - **Fix:** `VICTORY_STAND_IN_ALPHA` (0 to 255, 128 as before unless set). At 0 such
+    leaves are left out until their texture comes.
+- **#18 Explicit-LOD samples with offsets** (`victory-shader` `lower.rs`; upstream #3168).
+  `image_sample_l_o` was not translated, so a shader using it was refused. It is now.
+- **#19 Sampled wakes keep to their heap** (`descriptor.rs`, `sampled.rs`; upstream #3124).
+  A wake for a slot that sampled eviction put back carries its heap's id, so a new heap
+  at a reused address is not woken in its place.
 
 ### Not merged
 
