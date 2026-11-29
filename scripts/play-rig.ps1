@@ -464,6 +464,17 @@ function Get-RigSettings($rig) {
         }
     }
 
+    # Slot eviction may take textures shown by slots shaders pick by index once the shader marks say none read
+    # them (the launcher keeps it off for foliage flicker seen 2026-11-28). Measured on an RTX 5070 Ti 16 GB at
+    # 1440p with frame generation (2026-11-29, release builds over the same stretch, one run each): the texture
+    # queue was full ("new textures wait") in 89 % of its checks without it and 12 % with it; the slowest 5 % of
+    # seconds went from 7.1 to 20.8 fps, none under 10 fps. Watch foliage for flicker; -Set VICTORY_SAMPLED_EVICT=0
+    # turns it off.
+    if ($rig.Gpu.VramMB -gt 0 -and $rig.Gpu.VramMB -le 16384) {
+        $switchSet.VICTORY_SAMPLED_EVICT = '1'
+        $why.Add(("VICTORY_SAMPLED_EVICT=1 : a {0:N0} GB card ran its texture room full; eviction may take textures no shader read lately" -f ($rig.Gpu.VramMB / 1024)))
+    }
+
     if ($Fps -gt 0) { $o.Fps = $Fps; $why.Add("frame cap $Fps") }
     elseif ($rig.Gpu.Refresh -ge 100) { $why.Add("no frame cap: a $($rig.Gpu.Refresh) Hz monitor is above anything the layer renders") }
 
