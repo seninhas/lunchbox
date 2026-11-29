@@ -30,8 +30,16 @@
 //! at most a second, then the pipeline is made again a second later
 //! (`pipeline::make`, `RETRY_AFTER_MS`), and is never recorded as refused.
 //!
-//! `VICTORY_COMPILE_MEMORY=0` leaves the admission out (compiles are still
-//! measured and logged).
+//! Off by default (`VICTORY_COMPILE_MEMORY=1` turns the admission on;
+//! compiles are measured and logged either way). On, it held v2026.11.29.01
+//! at 0.1-0.2 fps on a 32 GB PC with an RTX 5080 (28.03: 25 fps, same save,
+//! same settings): the title commits some 25 GB, so the commit Windows can
+//! still promise sits near 1.5 GB in the world, under the 4 GB floor, and
+//! every compile was put off, with none running too (Windows grows a
+//! system-managed page file when commit nears its limit, so that figure is
+//! not where allocations fail). No pipeline was made after the first
+//! seconds; the recording threads waited up to a second per refused compile,
+//! 5 to 10 s a frame.
 //!
 //! shortcut: the private bytes of the process are the process's, not the
 //! compile's: what a thread allocates for the title while a compile runs is
@@ -62,14 +70,15 @@ const LINE_MS: u64 = 5_000;
 const WAIT_WORKER: Duration = Duration::from_secs(10);
 const WAIT_OTHER: Duration = Duration::from_millis(1000);
 
-/// Whether compiles are admitted by memory (`VICTORY_COMPILE_MEMORY`, on).
+/// Whether compiles are admitted by memory (`VICTORY_COMPILE_MEMORY=1`; off
+/// by default, see the module's notes).
 fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var_os("VICTORY_COMPILE_MEMORY").is_none_or(|v| v != "0");
+        let on = std::env::var_os("VICTORY_COMPILE_MEMORY").is_some_and(|v| v == "1");
         tracing::info!(
             on,
-            "compile memory: a driver compile starts only while the PC's commit, less what the compiles running are expected to take (first guess {} MB each, then learned), stays over the commit floor; under the soft floor of free memory they go one at a time (VICTORY_COMPILE_MEMORY=0 turns it off)",
+            "compile memory: a driver compile starts only while the PC's commit, less what the compiles running are expected to take (first guess {} MB each, then learned), stays over the commit floor; under the soft floor of free memory they go one at a time (VICTORY_COMPILE_MEMORY=1 turns it on, off by default)",
             FIRST_GUESS >> 20
         );
         on

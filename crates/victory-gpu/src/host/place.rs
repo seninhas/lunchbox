@@ -45,6 +45,54 @@ pub(super) fn on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_COPIES_IN_PLACE").is_none_or(|v| v != "0"))
 }
 
+/// Whether [`HostList::place_copy`], on its path without narrowed barriers,
+/// also puts the host copy it writes back in the legacy `COMMON` state
+/// (`VICTORY_PLACE_COMMON=0`: not, as before).
+///
+/// That path orders the copy with global enhanced barriers, which do not
+/// change a buffer's legacy state. The copy promotes the destination from
+/// `COMMON` to `COPY_DEST`, and the buffer stays there for the rest of the
+/// list: run S (2026-11-29) had all 203,397 debug-layer COPY_DEST errors on
+/// "title buffer ... on the card" copies, 121,848 at a root shader-resource
+/// read and 81,549 at a copy that reads it, later in the same list.
+/// A transition back to `COMMON` lets those reads promote it again.
+pub(crate) fn back_to_common() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PLACE_COMMON").is_none_or(|v| v != "0"))
+}
+
+impl HostList {
+    /// With [`back_to_common`]: `buffer` was read by a copy of this list
+    /// with nothing after it, so the debug layer holds it promoted to
+    /// `COPY_SOURCE`.
+    fn read_by_copy(&self, buffer: &ID3D12Resource) {
+        if back_to_common() {
+            self.deferred().copy_read.insert(buffer.as_raw() as usize);
+        }
+    }
+
+    /// With [`back_to_common`]: before a copy into `buffer`, the transition
+    /// out of `COPY_SOURCE` its promotion by an earlier read in this list
+    /// needs (run T: 7,245 copies into such a buffer and 7,233 transitions
+    /// that took it for `COPY_DEST`). After it, `buffer` is in `COPY_DEST`
+    /// either way.
+    ///
+    /// # Safety
+    /// An open list; a live buffer.
+    unsafe fn before_copy_into(&self, buffer: &ID3D12Resource) {
+        if back_to_common() && self.deferred().copy_read.remove(&(buffer.as_raw() as usize)) {
+            // SAFETY: the caller's.
+            unsafe {
+                crate::barstat::rb(&self.list, &[transition(
+                    buffer,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                )]);
+            }
+        }
+    }
+}
+
 /// The most bytes copied out of memory shaders do not write.
 const MOST: usize = 8 << 20;
 
@@ -566,6 +614,12 @@ impl HostList {
             }
         } else {
             unsafe { wait_for_all(host, &self.list) };
+            // A copy from another buffer writes `to` first; one from `to`
+            // itself reads it first and goes behind its own transition.
+            if own.as_ref().is_none_or(|from| from.buffer.as_raw() != to.buffer.as_raw()) {
+                // SAFETY: an open list; a live buffer.
+                unsafe { self.before_copy_into(&to.buffer) };
+            }
         }
         match (&own, &scratch) {
             (Some(from), _) => {
@@ -606,12 +660,26 @@ impl HostList {
                             }
                         } else {
                             crate::barstat::rb(&self.list, &[transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                            // The first copy promoted the host copy to
+                            // `COPY_SOURCE` (or found it there); the second
+                            // writes it.
+                            if back_to_common() {
+                                self.deferred().copy_read.remove(&(to.buffer.as_raw() as usize));
+                                crate::barstat::rb(&self.list, &[transition(
+                                    &to.buffer,
+                                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                    D3D12_RESOURCE_STATE_COPY_DEST,
+                                )]);
+                            }
                             wait_for_all(host, &self.list);
                         }
                         self.list.CopyBufferRegion(&to.buffer, at, &between, 0, len as u64);
                     }
                 } else {
                     unsafe { self.list.CopyBufferRegion(&to.buffer, at, &from.buffer, offset, len as u64) };
+                    if !narrow {
+                        self.read_by_copy(&from.buffer);
+                    }
                 }
                 STATS[2].fetch_add(1, Ordering::Relaxed);
             }
@@ -649,8 +717,18 @@ impl HostList {
                 unsafe { wait_for_all(host, &self.list) };
             }
         } else {
-            // SAFETY: an open list.
-            unsafe { wait_for_all(host, &self.list) };
+            // SAFETY: an open list; a live destination buffer, which the copy
+            // above promoted to `COPY_DEST` ([`back_to_common`]).
+            unsafe {
+                if back_to_common() {
+                    crate::barstat::rb(&self.list, &[transition(
+                        &to.buffer,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        D3D12_RESOURCE_STATE_COMMON,
+                    )]);
+                }
+                wait_for_all(host, &self.list);
+            }
         }
         STATS[0].fetch_add(1, Ordering::Relaxed);
         STATS[1].fetch_add(len as u64, Ordering::Relaxed);
@@ -744,6 +822,7 @@ impl HostList {
             }
             wait_for_all(host, &self.list);
             self.list.CopyBufferRegion(&cbv_buf, at, &from.buffer, from.offset(src as u64), len as u64);
+            self.read_by_copy(&from.buffer);
             crate::barstat::rb(&self.list, &[transition(
                 &cbv_buf,
                 D3D12_RESOURCE_STATE_COPY_DEST,
@@ -810,6 +889,7 @@ impl HostList {
             } else {
                 wait_for_all(host, &self.list);
                 self.list.CopyBufferRegion(&between, 0, &from.buffer, from.offset(src as u64), len as u64);
+                self.read_by_copy(&from.buffer);
                 crate::barstat::rb(&self.list, &[transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
                 wait_for_all(host, &self.list);
             }

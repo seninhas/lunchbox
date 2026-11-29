@@ -3848,6 +3848,11 @@ struct Deferred {
     /// Current per-recording GPU buffer `(buffer, capacity, used)` for
     /// inline placed constant snapshots ([`place`]).
     placed_cbv: Option<(ID3D12Resource, u64, u64)>,
+    /// Host copies (by interface pointer) that a copy of [`place`] read in
+    /// this recording without a barrier after it, so the debug layer holds
+    /// them promoted to `COPY_SOURCE` until the list ends; a copy into one
+    /// goes behind an explicit transition (`place::back_to_common`).
+    copy_read: std::collections::HashSet<usize>,
     /// Device-local buffers of `HostList::between` left in `COPY_SOURCE` until
     /// `HostList::close` returns them to `COMMON`.
     between_uavs: Vec<(ID3D12Resource, u64)>,
@@ -3906,6 +3911,7 @@ impl Deferred {
         self.detiles.clear();
         self.placed_written.clear();
         self.placed_cbv = None;
+        self.copy_read.clear();
     }
 }
 

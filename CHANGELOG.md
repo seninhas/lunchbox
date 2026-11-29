@@ -8,6 +8,69 @@ DLSS Quality, launched with `Play-MyRig.cmd`.
 
 ## 2026-11-29
 
+### Merged after run T
+
+Run T (#23, #24 and #25 together): COPY_DEST errors 0, no hang, clean close, no
+"compile put off" refusals. #23's follow-up and #26 go into run U.
+
+- **#23 Card copies of title buffers put back in COMMON after a copy** (`host/place.rs`).
+  - **Run T:** COPY_DEST errors went from 203,397 to 0, with no hang and a clean close.
+    It left about 7,200 new mismatches on the same buffers, fixed below; run U checks
+    the fix.
+  - **Problem:** run S traced all 203,397 debug-layer COPY_DEST errors to "title buffer ...
+    on the card": 121,848 at a root shader-resource read and 81,549 at a copy that reads
+    the buffer, later in the same list than a copy that wrote it.
+  - **Cause:** `place_copy` writes those buffers mid-list and, on its default path (no
+    `VICTORY_NARROW_BARRIERS`), orders the copy only with global enhanced barriers. Those
+    do not change a buffer's legacy state, so the copy's implicit promotion from COMMON
+    to COPY_DEST stays for the rest of the list.
+  - **Fix:** after the copy, a legacy transition COPY_DEST to COMMON on the destination,
+    so later reads promote it again. When the source is the same buffer, it also goes
+    from COPY_SOURCE to COPY_DEST between its two copies. The global barriers stay as
+    they were, and the narrowed path is unchanged. `VICTORY_PLACE_COMMON=0` turns it off.
+  - **Follow-up:** run T showed 7,245 copies into a buffer the debug layer held promoted
+    to COPY_SOURCE by an earlier read in the same list, and 7,233 transitions that took
+    it for COPY_DEST. The list now notes the card copies its own copies read. A copy
+    into one of those goes behind a COPY_SOURCE to COPY_DEST transition first.
+  - **What to check:** the debug layer's error count with `VICTORY_D3D12_DEBUG=1` (0
+    COPY_DEST, and none of the 0x800 COPY_SOURCE mismatches), plus no hang and a clean
+    close.
+- **#24 Compile memory admission off by default** (`compilemem.rs`; upstream #3347).
+  - **Problem:** upstream found that on a 32 GB PC (RTX 5080) the title commits some
+    25 GB in the world, so the commit Windows can still promise sits near 1.5 GB, under
+    the guard's 4 GB floor. Every driver compile was then put off, the recording threads
+    waited up to a second for each, and frames took 5 to 10 s (0.1 to 0.2 fps) where an
+    earlier build ran at 25 fps. The test PC has 32 GB too.
+  - **Change:** the admission is off unless `VICTORY_COMPILE_MEMORY=1`. Compiles are
+    still measured and logged.
+  - **Run T (test PC):** no "compile put off" refusals.
+- **#25 Explicit LOD kept in 2D array gathers** (`victory-shader` `lower.rs`; upstream
+  #3369).
+  - **Problem:** a gather from a 2D array texture with an explicit level read its four
+    texels from level 0, and the array layer could be lost. NVIDIA and WARP also rounded
+    slice ties differently.
+  - **Fix:** read the four texels from the requested level, keep the layer in each load,
+    and resolve slice ties explicitly after clamping. New GPU readback tests cover mips,
+    layers, offsets, A16 and NSA. The test harness got a 2D array view.
+  - In run T with #23 and #24; nothing reported against it.
+- **#26 0x1c8 render state decoder** (`loose_state.rs`, `device.rs`; after lobomfz,
+  VIctory-xmem 109cdb56). Diagnostics only; nothing is made from it yet.
+  - **What it is:** decodes the register header of the title's 0x1c8 graphics pipeline
+    descriptions into blend, rasterizer, depth and stencil state, colour exports, and what
+    the pixel and vertex stages read and write. Header offsets and the blend proof are
+    lobomfz's; every field was checked again against AMD's public GFX10 layouts.
+  - **Beyond lobomfz's decoder:** it lists every reason a state has no D3D12 counterpart,
+    not only the first. It decodes wireframe, polygon offset only where enabled, depth-only
+    passes, logic ops, the stencil reference, pixel shader depth, stencil and coverage
+    exports, discard, conservative depth, interpolation modes and system values, per-input
+    flat and default settings, vertex point size and RT and viewport index outputs, export
+    formats, and a target-mask check. It also handles the 0x54 shift of primitive (NGG)
+    pipelines.
+  - **Use:** in a diagnostics build with
+    `VICTORY_DECODE_1C8=1`, the first 16 calls and every power of two after log the decoded
+    state and a running count of the reasons. 11 unit tests. It is in victory-gpu, so
+    shader caches are not rebuilt.
+
 ### Merged after run Q
 
 Run Q (#14 to #19 with `VICTORY_STAND_IN_ALPHA=0`): the montage was textured, no hang,
@@ -47,20 +110,7 @@ stable 10 s after the boat. Play-MyRig now sets `VICTORY_STAND_IN_ALPHA=0` by it
     device-removed data on.
   - **Change:** with `VICTORY_D3D12_DEBUG=1` in a diagnostics build, they are set too.
     No barrier changes. Release builds are unchanged.
-
-### Open
-
-- **#25 Explicit LOD kept in 2D array gathers** (`victory-shader` `lower.rs`; upstream
-  #3369).
-  - **Problem:** a gather from a 2D array texture with an explicit level read its four
-    texels from level 0, and the array layer could be lost. NVIDIA and WARP also rounded
-    slice ties differently.
-  - **Fix:** read the four texels from the requested level, keep the layer in each load,
-    and resolve slice ties explicitly after clamping. New GPU readback tests cover mips,
-    layers, offsets, A16 and NSA. The test harness got a 2D array view.
-  - Not yet run on the test PC.
-
-- **#22 Play-MyRig turns on the texture queue index** (`scripts/play-rig.ps1`).
+- **#22 Play-MyRig turns on the texture queue index** (`scripts/play-rig.ps1`). Merged.
   - **Problem:** every pass over the texture queue scans all 25,000 to 33,000 queued
     slots under its lock, even when few of them are due.
   - **Change:** Play-MyRig sets `VICTORY_DUE_INDEX=1`, which keeps the same queue entries
