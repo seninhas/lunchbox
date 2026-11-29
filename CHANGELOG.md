@@ -8,7 +8,47 @@ DLSS Quality, launched with `Play-MyRig.cmd`.
 
 ## 2026-11-29
 
+### Open, not tested in game
+
+Ported from upstream and its forks. Each PR sits on main on its own.
+
+- **#14 First texture uploads admitted when their missing tiles fit** (`resource.rs`,
+  `tiles.rs`, `shadow.rs`; upstream #2986 and #2940).
+  - **Problem:** textures missing in the iguana and car montage with the budget full at
+    12.3 GB and 14,000 to 18,000 new textures asked for every 5 s.
+  - **Fix:** count only tiles actually given, admit a first upload whose missing tiles
+    fit, map the packed tail and coarse mips before level 0, and credit free pool block
+    space up to the real budget margin.
+- **#15 Busy slots kept on eviction; no address-space walk in release** (`resource.rs`,
+  `procmem.rs`; upstream #2877). `VICTORY_PROCESS_MEMORY=1` turns the walk back on.
+- **#16 card_steps speedups** (`host/card_steps.rs`, `descriptor.rs`; upstream #2812 from
+  foxhound PR #36). Pruned dependency scans and batched constant slot writes.
+  - **Run P** (#14 to #16 together, `claude/run-p-88xwlx`): stable, median 27.1 fps,
+    slowest 5% at 20.5, no hang. People in the montage are textured now; the bushes and
+    trees around the motel sign are still white shards. The texture room was full in 16%
+    of checks.
+- **#17 Stand-in alpha for textures not there yet** (`descriptor/host.rs`).
+  - **Problem:** a texture with no host copy yet (the room full, or its first upload
+    still running) is shown as a 1x1 gray stand-in at half alpha. An alpha-tested leaf
+    passes its test at half, so it is drawn as a flat gray card that the sun makes white.
+  - **Fix:** `VICTORY_STAND_IN_ALPHA` (0 to 255, 128 as before unless set). At 0 such
+    leaves are left out until their texture comes.
+- **#18 Explicit-LOD samples with offsets** (`victory-shader` `lower.rs`; upstream #3168).
+  `image_sample_l_o` was not translated, so a shader using it was refused. It is now.
+- **#19 Sampled wakes keep to their heap** (`descriptor.rs`, `sampled.rs`; upstream #3124).
+  A wake for a slot that sampled eviction put back carries its heap's id, so a new heap
+  at a reused address is not woken in its place.
+
 ### Not merged
+
+- **#13 Upstream hotfixes** (8 commits from trustno1-coder main since 829188e). **Closed.**
+  - **Tried:** 393,216 dynamic descriptor slots, render-target aliasing off, the plain
+    next-fit slot scan, idle list trimming and scratch release at landing, wave64 folding
+    off, the 1440p UI pool, pad record and replay.
+  - **Evidence:** in runs H to O it hung the GPU at the plane and in the car montage, and
+    victory.exe could not be closed. #14 and #16 were cleared in that bisect, as were the
+    scratch-release and dynamic-slot switches on their own. Restoring its other switches
+    gave a white screen. Its prompt change also hid the keyboard prompts.
 
 - **#10 Card-memory copies no longer left in COPY_DEST** (`host.rs`, `host/send.rs`). **Draft:
   did not fix it.**
