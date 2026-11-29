@@ -50,6 +50,17 @@ stable 10 s after the boat. Play-MyRig now sets `VICTORY_STAND_IN_ALPHA=0` by it
 
 ### Open
 
+- **#24 Compile memory admission off by default** (`compilemem.rs`; upstream #3347).
+  - **Problem:** upstream found that on a 32 GB PC (RTX 5080) the title commits some
+    25 GB in the world, so the commit Windows can still promise sits near 1.5 GB, under
+    the guard's 4 GB floor. Every driver compile was then put off, the recording threads
+    waited up to a second for each, and frames took 5 to 10 s (0.1 to 0.2 fps) where an
+    earlier build ran at 25 fps. The test PC has 32 GB too.
+  - **Change:** the admission is off unless `VICTORY_COMPILE_MEMORY=1`. Compiles are
+    still measured and logged.
+  - **What to check:** if a run on the test PC still shows "compile memory" refusals or
+    pipelines that are late to appear, this is the reason. Not yet run on the test PC.
+
 - **#22 Play-MyRig turns on the texture queue index** (`scripts/play-rig.ps1`).
   - **Problem:** every pass over the texture queue scans all 25,000 to 33,000 queued
     slots under its lock, even when few of them are due.
