@@ -226,6 +226,15 @@ pub(crate) fn failed(
     code: &[&[u8]],
 ) {
     let key = key(shaders);
+    // Out of memory, the guard's refusal or the driver's own: a pause, not a
+    // refusal ([`crate::memguard::driver_out_of_memory`]). The pipeline's maker
+    // sees the thread's flag and makes it again later.
+    if error.code() == windows::Win32::Foundation::E_OUTOFMEMORY {
+        if !crate::memguard::deferred() {
+            crate::memguard::driver_out_of_memory(stage);
+        }
+        return;
+    }
     let hr = error.code().0 as u32;
     let host = crate::host::host();
     let removed = host

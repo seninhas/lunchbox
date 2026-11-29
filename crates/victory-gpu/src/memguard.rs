@@ -148,6 +148,30 @@ pub(crate) fn refuse_compile(what: &str, verdict: Verdict, figures: Option<Figur
     DEFERRED.set(true);
 }
 
+/// Driver compiles that gave `E_OUTOFMEMORY` past the guard, since the start.
+static DRIVER_OUT_OF_MEMORY: AtomicU64 = AtomicU64::new(0);
+
+/// A compile the driver itself gave up for want of memory (`E_OUTOFMEMORY`)
+/// although the guard let it start: put off as the guard's own refusals are,
+/// not refused for the run. One run had 580 pipelines refused for good this
+/// way (371 mesh, 128 graphics, 81 compute) while commit hovered near its
+/// limit; their draws were dropped until the game was closed, though the
+/// memory came back minutes later.
+pub(crate) fn driver_out_of_memory(what: &str) {
+    let n = DRIVER_OUT_OF_MEMORY.fetch_add(1, Ordering::Relaxed) + 1;
+    if n == 1 || n.is_power_of_two() {
+        let figures = figures_now();
+        tracing::warn!(
+            what,
+            so_far = n,
+            free_physical_mb = figures.map_or(0, |f| f.free_physical >> 20),
+            free_commit_mb = figures.map_or(0, |f| f.free_commit >> 20),
+            "the driver found no memory for a compile: it is put off and made again later"
+        );
+    }
+    DEFERRED.set(true);
+}
+
 /// Whether a compile on this thread was refused by the guard since the last
 /// call. A pipeline whose compile was refused so is not refused for good: it
 /// is made again later (`pipeline::make`).
