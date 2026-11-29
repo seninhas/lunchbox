@@ -8,6 +8,30 @@ DLSS Quality, launched with `Play-MyRig.cmd`.
 
 ## 2026-11-29
 
+### Open, not tested in game
+
+Ported from upstream and its forks for the next run. Merge after a run on the test PC.
+
+- **#13 Upstream hotfixes** (8 commits from trustno1-coder main since 829188e).
+  - **Problem:** see-through patches while an area streams in, block artifacts, character
+    artifacts, tree flashing.
+  - **Fix:** 393,216 dynamic descriptor slots on a capped host (262,144 dropped up to
+    1,900 draws in 5 s), render-target aliasing off (`VICTORY_ALIAS_TARGETS=1` to turn on),
+    plain next-fit slot scan (`VICTORY_SLOTS_BITMAP=1` for the bitmap), idle list trimming
+    restored, wave64 folding off (`VICTORY_WAVE_FOLDED=1`), UI pool for 1440p, prompts
+    follow F1, pad record and replay.
+- **#14 First texture uploads admitted when their missing tiles fit** (`resource.rs`,
+  `tiles.rs`, `shadow.rs`; upstream #2986 and #2940).
+  - **Problem:** textures missing in the iguana and car montage with the budget full at
+    12.3 GB and 14,000 to 18,000 new textures asked for every 5 s.
+  - **Fix:** count only tiles actually given, admit a first upload whose missing tiles
+    fit, map the packed tail and coarse mips before level 0, and credit free pool block
+    space up to the real budget margin.
+- **#15 Busy slots kept on eviction; no address-space walk in release** (`resource.rs`,
+  `procmem.rs`; upstream #2877). `VICTORY_PROCESS_MEMORY=1` turns the walk back on.
+- **#16 card_steps speedups** (`host/card_steps.rs`, `descriptor.rs`; upstream #2812 from
+  foxhound PR #36). Pruned dependency scans and batched constant slot writes.
+
 ### Not merged
 
 - **#10 Card-memory copies no longer left in COPY_DEST** (`host.rs`, `host/send.rs`). **Draft:
