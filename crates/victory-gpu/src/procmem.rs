@@ -1,5 +1,5 @@
-//! What holds the process's memory, said in the log every five seconds, in
-//! every build.
+//! What holds the process's memory, said in the log every five seconds in
+//! diagnostics builds (`VICTORY_PROCESS_MEMORY=1` in release builds; `=0` off).
 //!
 //! `copystat`'s memory lines (diagnostics builds) sort the process's memory
 //! by what the layer's own counters say. This looks at the address space
@@ -23,8 +23,11 @@
 //! census does not find at console addresses or in our counters is "unnamed"
 //! there; the process heaps' retained free blocks can be asked for with
 //! `VICTORY_PROCESS_HEAPS=1` (it walks the process heaps, which takes their
-//! locks: off by default). The walk runs on a thread of its own, so a slow
-//! one holds up no frame; `VICTORY_PROCESS_MEMORY=0` leaves the line out.
+//! locks: off by default). The walk runs on a thread of its own, but
+//! `VirtualQuery` over the whole address space holds Windows' address-space
+//! lock against `VirtualProtect` and write-watch resets. Release builds leave
+//! the walk off unless `VICTORY_PROCESS_MEMORY=1`. `=0` turns it off in a
+//! diagnostics build.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
@@ -191,10 +194,19 @@ fn heaps() -> (u64, u64, usize) {
     }
 }
 
-/// Whether the line is made (`VICTORY_PROCESS_MEMORY=0`: not).
+fn enabled(setting: Option<&str>, diagnostics: bool) -> bool {
+    match setting.map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => diagnostics,
+    }
+}
+
+/// Whether the line is made (`VICTORY_PROCESS_MEMORY=1` in release builds;
+/// `=0` turns it off in diagnostics builds).
 fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PROCESS_MEMORY").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| enabled(std::env::var("VICTORY_PROCESS_MEMORY").ok().as_deref(), cfg!(feature = "diagnostics")))
 }
 
 /// Starts the line on a thread of its own; called with the frame-rate
@@ -342,5 +354,14 @@ mod tests {
         assert!(c.image > 0);
         assert!(c.regions > 10);
         drop(big);
+    }
+
+    #[test]
+    fn address_space_walk_is_diagnostics_only_unless_asked_for() {
+        assert!(!enabled(None, false));
+        assert!(enabled(None, true));
+        assert!(enabled(Some("1"), false));
+        assert!(!enabled(Some("0"), true));
+        assert!(!enabled(Some("0"), false));
     }
 }
