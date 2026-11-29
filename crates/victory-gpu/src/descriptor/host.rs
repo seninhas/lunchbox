@@ -5012,24 +5012,26 @@ impl HostHeap {
         }
     }
 
+    /// Replaces slot `index`'s retained resource with a clone of `resource`
+    /// (unless its raw COM pointer already matches) and returns any displaced
+    /// resource for retirement.
+    fn replace_kept_ref(&self, index: u32, resource: Option<&ID3D12Resource>) -> Option<ID3D12Resource> {
+        let slot = self.kept.get(index as usize)?;
+        use windows::core::Interface;
+        let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+        // The same again: nothing to clone or retire.
+        if slot.as_ref().map(Interface::as_raw) == resource.map(Interface::as_raw) {
+            return None;
+        }
+        std::mem::replace(&mut *slot, resource.cloned())
+    }
+
     /// As [`HostHeap::keep`], borrowing `resource` so a slot that already
     /// holds the same COM object returns without cloning (`AddRef`/`Release`).
     fn keep_ref(&self, index: u32, resource: Option<&ID3D12Resource>) {
-        let Some(slot) = self.kept.get(index as usize) else {
-            return;
-        };
-        let old = {
-            use windows::core::Interface;
-            let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
-            // The same again: nothing to clone or retire.
-            if slot.as_ref().map(Interface::as_raw) == resource.map(Interface::as_raw) {
-                return;
-            }
-            std::mem::replace(&mut *slot, resource.cloned())
-        };
         // A running submission may still read the old resource through
         // this slot.
-        if let Some(old) = old {
+        if let Some(old) = self.replace_kept_ref(index, resource) {
             crate::host::retire_resource(old);
         }
     }
@@ -5158,7 +5160,15 @@ impl HostHeap {
             ptr: self.gpu + u64::from(index) * u64::from(self.step),
         }
     }
+}
 
+fn constant_host_and_holds() -> Option<(&'static crate::host::Host, bool)> {
+    static HOLDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let holds = *HOLDS.get_or_init(|| std::env::var_os("VICTORY_SLOT_HOLDS").is_none_or(|v| v != "0"));
+    Some((host()?, holds))
+}
+
+impl HostHeap {
     /// Makes slot `index` (a dynamic one) a constant buffer view of host
     /// memory, `size` bytes at `gpu` of `buffer`, which the slot holds.
     ///
@@ -5169,9 +5179,45 @@ impl HostHeap {
     /// lost the device to a page fault in the memory of three freed ones.
     /// `VICTORY_SLOT_HOLDS=0`: only the list holds it, as before.
     pub(crate) fn constant_at(&self, index: u32, buffer: &ID3D12Resource, gpu: u64, size: u32) {
-        static HOLDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let holds = *HOLDS.get_or_init(|| std::env::var_os("VICTORY_SLOT_HOLDS").is_none_or(|v| v != "0"));
-        let Some(host) = host() else { return };
+        let Some((host, holds)) = constant_host_and_holds() else { return };
+        // SAFETY: a live buffer that holds the range.
+        let buffer_gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        if let Some(old) = self.write_constant_slot(host, buffer_gpu, buffer, holds.then_some(buffer), index, gpu, size) {
+            crate::host::retire_resource(old);
+        }
+    }
+
+    /// Batched [`HostHeap::constant_at`] for multiple `(index, gpu, size)`
+    /// slots backed by `buffer`, hoisting `host()` and
+    /// `GetGPUVirtualAddress()` once across the batch. Ported from
+    /// `readmet3xt-lab/foxhound` commit `6c67166d` (PR #36, by Dilim0n,
+    /// GPL-3.0-or-later).
+    pub(crate) fn constant_at_batch(&self, buffer: &ID3D12Resource, slots: &[(u32, u64, u32)]) {
+        if slots.is_empty() {
+            return;
+        }
+        let Some((host, holds)) = constant_host_and_holds() else { return };
+        // SAFETY: a live buffer that holds the ranges.
+        let buffer_gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        let keep = holds.then_some(buffer);
+        for &(index, gpu, size) in slots {
+            if let Some(old) = self.write_constant_slot(host, buffer_gpu, buffer, keep, index, gpu, size) {
+                crate::host::retire_resource(old);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_constant_slot(
+        &self,
+        host: &crate::host::Host,
+        buffer_gpu: u64,
+        buffer: &ID3D12Resource,
+        keep: Option<&ID3D12Resource>,
+        index: u32,
+        gpu: u64,
+        size: u32,
+    ) -> Option<ID3D12Resource> {
         let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
             BufferLocation: gpu,
             SizeInBytes: constant_bytes(size),
@@ -5185,8 +5231,7 @@ impl HostHeap {
         // A program that reads it as raw bytes reads its twin.
         let twin = self.twin(index).filter(|_| desc.SizeInBytes > 0);
         if let Some(twin) = twin {
-            // SAFETY: a live buffer that holds the range.
-            let first = (gpu - unsafe { buffer.GetGPUVirtualAddress() }) / 4;
+            let first = (gpu - buffer_gpu) / 4;
             let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: DXGI_FORMAT_R32_TYPELESS,
                 ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
@@ -5207,7 +5252,7 @@ impl HostHeap {
         self.write_stride(index, 0);
         // After the descriptor: what it showed is let go when nothing shows
         // it any more.
-        self.keep_ref(index, holds.then_some(buffer));
+        self.replace_kept_ref(index, keep)
     }
 
     /// Renderer port 5 (`crate::port_cbv`): makes slot `index` (a dynamic
@@ -10347,6 +10392,33 @@ mod zero_alloc_tests {
         assert!(matches!(crate::host::references(&buf_b), 1 | 2));
 
         heap.release(heap.id(), s0, 1, true);
+    }
+
+    #[test]
+    fn constant_at_batch_writes_slots_and_retires_replaced_buffers() {
+        use windows::core::Interface;
+
+        let Some(h) = host() else { return };
+        let Some(heap) = HostHeap::new(false, 4) else { return };
+        let s0 = heap.dynamic(3).unwrap();
+        let (buf_a, _) = h.upload_buffer(1024).expect("upload buffer A");
+        let (buf_b, _) = h.upload_buffer(1024).expect("upload buffer B");
+        // SAFETY: live upload buffers.
+        let (gpu_a, gpu_b) = unsafe { (buf_a.GetGPUVirtualAddress(), buf_b.GetGPUVirtualAddress()) };
+
+        heap.constant_at_batch(&buf_a, &[]);
+        heap.constant_at_batch(&buf_a, &[(s0, gpu_a, 256), (s0 + 1, gpu_a + 256, 256), (s0 + 2, gpu_a + 512, 256)]);
+        for k in 0..3 {
+            assert_eq!(heap.kept_in(s0 + k).as_ref().map(Interface::as_raw), Some(buf_a.as_raw()));
+        }
+
+        heap.constant_at_batch(&buf_b, &[(s0, gpu_b, 256), (s0 + 1, gpu_b + 256, 256), (s0 + 2, gpu_b + 512, 256)]);
+        for k in 0..3 {
+            assert_eq!(heap.kept_in(s0 + k).as_ref().map(Interface::as_raw), Some(buf_b.as_raw()));
+        }
+        assert!(matches!(crate::host::references(&buf_a), 1 | 4));
+
+        heap.release(heap.id(), s0, 3, true);
     }
 }
 
