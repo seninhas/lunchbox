@@ -50,6 +50,32 @@ stable 10 s after the boat. Play-MyRig now sets `VICTORY_STAND_IN_ALPHA=0` by it
 
 ### Open
 
+- **#26 0x1c8 render state decoder** (`loose_state.rs`, `device.rs`; after lobomfz,
+  VIctory-xmem 109cdb56). Diagnostics only; nothing is made from it yet.
+  - **What it is:** decodes the register header of the title's 0x1c8 graphics pipeline
+    descriptions into blend, rasterizer, depth and stencil state, colour exports, and what
+    the pixel and vertex stages read and write. Header offsets and the blend proof are
+    lobomfz's; every field was checked again against AMD's public GFX10 layouts.
+  - **Beyond lobomfz's decoder:** it lists every reason a state has no D3D12 counterpart,
+    not only the first. It decodes wireframe, polygon offset only where enabled, depth-only
+    passes, logic ops, the stencil reference, pixel shader depth, stencil and coverage
+    exports, discard, conservative depth, interpolation modes and system values, per-input
+    flat and default settings, vertex point size and RT and viewport index outputs, export
+    formats, and a target-mask check. It also handles the 0x54 shift of primitive (NGG)
+    pipelines.
+  - **Use:** in a diagnostics build with
+    `VICTORY_DECODE_1C8=1`, the first 16 calls and every power of two after log the decoded
+    state and a running count of the reasons. 11 unit tests. It is in victory-gpu, so
+    shader caches are not rebuilt.
+- **#25 Explicit LOD kept in 2D array gathers** (`victory-shader` `lower.rs`; upstream
+  #3369).
+  - **Problem:** a gather from a 2D array texture with an explicit level read its four
+    texels from level 0, and the array layer could be lost. NVIDIA and WARP also rounded
+    slice ties differently.
+  - **Fix:** read the four texels from the requested level, keep the layer in each load,
+    and resolve slice ties explicitly after clamping. New GPU readback tests cover mips,
+    layers, offsets, A16 and NSA. The test harness got a 2D array view.
+  - Not yet run on the test PC.
 - **#24 Compile memory admission off by default** (`compilemem.rs`; upstream #3347).
   - **Problem:** upstream found that on a 32 GB PC (RTX 5080) the title commits some
     25 GB in the world, so the commit Windows can still promise sits near 1.5 GB, under
