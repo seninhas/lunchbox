@@ -58,8 +58,7 @@ stable 10 s after the boat. Play-MyRig now sets `VICTORY_STAND_IN_ALPHA=0` by it
     earlier build ran at 25 fps. The test PC has 32 GB too.
   - **Change:** the admission is off unless `VICTORY_COMPILE_MEMORY=1`. Compiles are
     still measured and logged.
-  - **What to check:** if a run on the test PC still shows "compile memory" refusals or
-    pipelines that are late to appear, this is the reason. Not yet run on the test PC.
+  - **Run T (test PC):** no "compile put off" refusals.
 
 - **#22 Play-MyRig turns on the texture queue index** (`scripts/play-rig.ps1`).
   - **Problem:** every pass over the texture queue scans all 25,000 to 33,000 queued
