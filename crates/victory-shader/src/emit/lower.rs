@@ -12549,7 +12549,7 @@ impl<'a> Lower<'a> {
                         return Err("a gather of several channels");
                     }
                     if matches!(name, "image_gather4_l" | "image_gather4_l_o")
-                        && coords == 2
+                        && matches!(kind, 2 | 7)
                         && spatial == 2
                     {
                         // The host's gather has no level: it read level 0
@@ -12582,6 +12582,32 @@ impl<'a> Lower<'a> {
                             .op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip]);
                         let half = self.s.m.f32(0.5f32.to_bits());
                         let one = self.s.m.f32(1.0f32.to_bits());
+                        // An array's slice is independent of its mip and
+                        // texel offsets. Clamp first (integer bounds), then
+                        // round to nearest-even explicitly: the Round_ne
+                        // path selected the upper layer at a literal half
+                        // on NVIDIA, though WARP selected the even one.
+                        let slice = if kind == 7 {
+                            let layers = self.s.m.extract(c, d, 2);
+                            let layers = self.s.m.cast(c, Cast::UiToFp, layers, f32t);
+                            let last = self.s.m.bin(c, Bin::Sub, layers, one);
+                            let slice = self.binary(35, cs[2], zero);
+                            let slice = self.binary(36, slice, last);
+                            let base = self.s.m.cast(c, Cast::FpToSi, slice, i32t);
+                            let whole = self.s.m.cast(c, Cast::SiToFp, base, f32t);
+                            let part = self.s.m.bin(c, Bin::Sub, slice, whole);
+                            let above = self.s.m.cmp(c, pred::OGT, part, half);
+                            let tie = self.s.m.cmp(c, pred::OEQ, part, half);
+                            let (z, o) = (self.s.m.i32(0), self.s.m.i32(1));
+                            let odd = self.s.m.bin(c, Bin::And, base, o);
+                            let odd = self.s.m.cmp(c, pred::NE, odd, z);
+                            let tie = self.s.m.bin(c, Bin::And, tie, odd);
+                            let up = self.s.m.bin(c, Bin::Or, above, tie);
+                            let by = self.s.m.select(c, up, o, z);
+                            self.s.m.bin(c, Bin::Add, base, by)
+                        } else {
+                            iu
+                        };
                         let (mut lo, mut hi) = ([iu; 2], [iu; 2]);
                         for k in 0..2 {
                             let n = self.s.m.extract(c, d, k as u32);
@@ -12611,7 +12637,7 @@ impl<'a> Lower<'a> {
                                 Attr::ReadOnly,
                                 self.s.t.res_ret,
                                 66,
-                                &[h, mip, x, y, iu, iu, iu, iu],
+                                &[h, mip, x, y, slice, iu, iu, iu],
                             );
                             *slot = self.s.m.extract(c, r, ch);
                             read = Some(r);
