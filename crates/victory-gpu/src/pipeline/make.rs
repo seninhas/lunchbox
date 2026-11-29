@@ -76,6 +76,9 @@ pub(crate) struct Pending {
     /// Until when (`crate::host::now_ms`) a compile put off for the PC's low
     /// memory is not tried again.
     retry_at: AtomicU64,
+    /// How many times its compile was put off for memory in a row: each one
+    /// waits twice as long before the next try ([`retry_after_ms`]).
+    deferrals: AtomicU32,
     /// The first frame whose draw of this pass over the screen was dropped
     /// after the whole wait (`u64::MAX`: none, or already drawn since).
     screen_dropped: AtomicU64,
@@ -375,6 +378,7 @@ impl Pending {
             waiters: AtomicU32::new(0),
             building: Mutex::new(()),
             retry_at: AtomicU64::new(0),
+            deferrals: AtomicU32::new(0),
         }
     }
 
@@ -427,6 +431,18 @@ impl Pending {
 /// is tried again.
 const RETRY_AFTER_MS: u64 = 1000;
 
+/// The longest pause between tries of one pipeline put off for memory.
+const RETRY_AFTER_MAX_MS: u64 = 16_000;
+
+/// The pause after the `n`th put-off in a row (1-based): 1 s, 2 s, 4 s, ...
+/// up to [`RETRY_AFTER_MAX_MS`]. With commit under the guard's floor for
+/// minutes, one run put off more than 16,000 compiles at 1 s each; the
+/// pipelines asked again every second kept the workers and the queue busy
+/// with work that could not start.
+fn retry_after_ms(n: u32) -> u64 {
+    RETRY_AFTER_MS.saturating_mul(1 << n.saturating_sub(1).min(16)).min(RETRY_AFTER_MAX_MS)
+}
+
 /// Records what a build gave in `slot`, once: true if it was recorded. A build
 /// that gave nothing because the memory guard put off its compile (`deferred`)
 /// is not recorded: the pipeline is not refused, only not made yet, and the
@@ -451,14 +467,16 @@ impl Pending {
     fn defer(&self) {
         static SAID: AtomicU64 = AtomicU64::new(0);
         let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+        let after = retry_after_ms(self.deferrals.fetch_add(1, Ordering::Relaxed).saturating_add(1));
         if n == 1 || n.is_power_of_two() {
             tracing::warn!(
                 shaders = ?self.shaders,
                 so_far = n,
-                "host pipeline not made: the PC is short of memory (memory guard); it is tried again {RETRY_AFTER_MS} ms later, its draws are dropped until then"
+                after_ms = after,
+                "host pipeline not made: the PC is short of memory (memory guard or the driver's E_OUTOFMEMORY); it is tried again later, its draws are dropped until then"
             );
         }
-        self.retry_at.store(crate::host::now_ms() + RETRY_AFTER_MS, Ordering::Relaxed);
+        self.retry_at.store(crate::host::now_ms() + after, Ordering::Relaxed);
         self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
     }
 }
@@ -1038,7 +1056,12 @@ fn wait(p: &Pending, frame: u64) {
     }
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
-    while p.made.get().is_none() {
+    // A build put off for memory meanwhile ([`Pending::defer`]) leaves the
+    // pipeline unqueued until its pause is over: nothing makes it during this
+    // wait, which would only run out. In one run a pass over the screen waited
+    // its whole 10 s, frame after frame, while commit sat under the guard's
+    // floor and every compile was put off.
+    while p.made.get().is_none() && !p.retry_waits() {
         let rest = left.saturating_sub(started.elapsed());
         if rest.is_zero() {
             break;
@@ -1926,6 +1949,40 @@ mod tests {
         });
         assert!(ran);
         assert!(matches!(p.made.get(), Some(None)), "now recorded (here: the host had no pipeline for no shaders)");
+    }
+
+    /// The driver's own `E_OUTOFMEMORY` is a pause as the guard's refusal is:
+    /// not recorded, tried again later, each pause twice the one before.
+    #[test]
+    fn a_pipeline_the_driver_found_no_memory_for_is_made_later() {
+        let p = Arc::new(Pending::new(Vec::new(), None));
+        let oom = windows::core::Error::from(windows::Win32::Foundation::E_OUTOFMEMORY);
+        let before = crate::host::now_ms();
+        p.make_with(|| {
+            super::super::refused::failed("graphics", &[], &oom, &[]);
+            None
+        });
+        assert!(p.made.get().is_none(), "not recorded as refused");
+        assert!(p.retry_waits());
+        assert!(!crate::memguard::deferred());
+        let first = p.retry_at.load(Ordering::Relaxed) - before;
+        p.retry_at.store(0, Ordering::Relaxed);
+        let before = crate::host::now_ms();
+        p.make_with(|| {
+            super::super::refused::failed("graphics", &[], &oom, &[]);
+            None
+        });
+        let second = p.retry_at.load(Ordering::Relaxed) - before;
+        assert!(second > first, "the second pause is longer: {first} then {second} ms");
+    }
+
+    #[test]
+    fn pauses_for_memory_double_up_to_their_ceiling() {
+        assert_eq!(retry_after_ms(1), 1000);
+        assert_eq!(retry_after_ms(2), 2000);
+        assert_eq!(retry_after_ms(4), 8000);
+        assert_eq!(retry_after_ms(5), RETRY_AFTER_MAX_MS);
+        assert_eq!(retry_after_ms(u32::MAX), RETRY_AFTER_MAX_MS);
     }
 
     /// A panic after a compile was put off on the thread is a failure of its
