@@ -22,6 +22,16 @@
 //! under it nothing is refused for that alone, compiles are let start one at
 //! a time. A floor of 3072 refused 4,182 compiles in one run.
 //!
+//! The commit left is counted as `crate::residency` counts it: the limit of
+//! the moment plus what the pagefiles may still grow by
+//! (`residency::available_commit`, `VICTORY_COMMIT_GROWTH=0` for the limit
+//! alone). Counted from the limit of the moment alone (`ullAvailPageFile`),
+//! a system-managed pagefile kept the guard at its floor through the whole
+//! world load: 1,325 to 1,354 compiles put off in each of three runs (RTX
+//! 5080, 32 GB, Series X, 1440p and 4K), the draws of those pipelines dropped
+//! and the game at 0.1 to 0.2 fps, with 3.9 GB left under the limit of the
+//! moment while the residency pass saw 83 GB that could still be committed.
+//!
 //! shortcut: the figures are the system's, read when asked, with no
 //! reservation: two threads that ask together can both be let through. The
 //! floors are large against any one compile, which covers that.
@@ -38,7 +48,8 @@ pub(crate) struct Figures {
     pub(crate) physical: u64,
     /// Physical memory available now.
     pub(crate) free_physical: u64,
-    /// Commit that can still be promised (the commit limit less the commit).
+    /// Commit that can still be promised: the commit limit less the commit,
+    /// plus what the pagefiles may still grow by.
     pub(crate) free_commit: u64,
 }
 
@@ -101,7 +112,7 @@ pub(crate) fn decide(size: u64, figures: Option<Figures>, floors: Floors) -> Ver
 /// The system's figures now (`crate::residency`'s own query).
 pub(crate) fn figures_now() -> Option<Figures> {
     let m = crate::residency::memory_status()?;
-    Some(Figures { physical: m.ullTotalPhys, free_physical: m.ullAvailPhys, free_commit: m.ullAvailPageFile })
+    Some(Figures { physical: m.ullTotalPhys, free_physical: m.ullAvailPhys, free_commit: crate::residency::available_commit(&m) })
 }
 
 /// The floors of this run.
@@ -146,6 +157,36 @@ pub(crate) fn refuse_compile(what: &str, verdict: Verdict, figures: Option<Figur
         );
     }
     DEFERRED.set(true);
+}
+
+/// Driver compiles that gave `E_OUTOFMEMORY` past the guard, since the start.
+static DRIVER_OUT_OF_MEMORY: AtomicU64 = AtomicU64::new(0);
+
+/// A compile the driver itself gave up for want of memory (`E_OUTOFMEMORY`)
+/// although the guard let it start: put off as the guard's own refusals are,
+/// not refused for the run. One run had 580 pipelines refused for good this
+/// way (371 mesh, 128 graphics, 81 compute) while commit hovered near its
+/// limit; their draws were dropped until the game was closed, though the
+/// memory came back minutes later.
+pub(crate) fn driver_out_of_memory(what: &str) {
+    let n = DRIVER_OUT_OF_MEMORY.fetch_add(1, Ordering::Relaxed) + 1;
+    if n == 1 || n.is_power_of_two() {
+        let figures = figures_now();
+        tracing::warn!(
+            what,
+            so_far = n,
+            free_physical_mb = figures.map_or(0, |f| f.free_physical >> 20),
+            free_commit_mb = figures.map_or(0, |f| f.free_commit >> 20),
+            "the driver found no memory for a compile: it is put off and made again later"
+        );
+    }
+    DEFERRED.set(true);
+}
+
+/// Compiles put off since the start (the F2 explainer tells the draws they
+/// leave out from those whose shaders do not translate).
+pub(crate) fn put_off() -> u64 {
+    REFUSED.load(Ordering::Relaxed)
 }
 
 /// Whether a compile on this thread was refused by the guard since the last
