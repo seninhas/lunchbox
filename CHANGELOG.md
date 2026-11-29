@@ -1,0 +1,125 @@
+# Changelog
+
+What changed in this fork, newest first. Each entry gives the problem, the fix, the
+evidence from runs on the test PC, and whether it has been checked in game.
+
+Test PC: RTX 5070 Ti 16 GB, Ryzen 7 9800X3D, 32 GB RAM, Series X profile at 1440p with
+DLSS Quality, launched with `Play-MyRig.cmd`.
+
+## 2026-11-29
+
+### Not merged
+
+- **#10 Card-memory copies no longer left in COPY_DEST** (`host.rs`, `host/send.rs`). **Draft:
+  did not fix it.**
+  - **Problem:** the debug layer logged 0x400 (COPY_DEST) errors: about 190,000 in run E,
+    as root shader resource and copy source.
+  - **Fix tried:** move the prelude's `shadow.buffer` to COMMON when no hash pass reads it.
+  - **Evidence:** run G still had 127,392 such errors in 301 s, against 189,524 in 338 s in
+    run E, the same rate within noise. Of those, 70,855 are "promoted from COMMON state",
+    meaning a copy and then a root SRV read in the same list with no barrier between, and
+    56,537 are "assumed at first use". So the cross-list prelude case isn't the source.
+    The real fix is a barrier between a copy and a root-view read within one list.
+
+### Merged
+
+- **#11 Play-MyRig turns on sampled-texture eviction for 16 GB cards** (`scripts/play-rig.ps1`).
+  - **Problem:** eviction freed nothing. About 18,600 of 47,000 idle textures were held by
+    slots that shaders pick by index, so the texture room filled up and new textures waited.
+  - **Fix:** `VICTORY_SAMPLED_EVICT=1` on cards of 16 GB or less, in the launcher only.
+    `play.rs` keeps it off because of the foliage flicker seen on 2026-11-28.
+    `-Set VICTORY_SAMPLED_EVICT=0` turns it off.
+  - **Evidence** (run B without, run F with):
+
+    | | Run B (without) | Run F (with) |
+    |---|---|---|
+    | Texture queue full | 144 of 162 checks | 17 of 141 checks |
+    | Slowest 5% of seconds | 7.1 fps | 20.8 fps |
+    | Seconds under 10 fps | 71 | 0 |
+
+    Run B was on 4b0fd6a and run F on e5d3fa3 plus #9, so not all of the gain comes from
+    this switch.
+  - **In game:** yes. Run F was called a notable improvement. Watch foliage for flicker.
+- **#9 Depth texture asked for its state at every draw** (`draw.rs`).
+  - **Problem:** a cached `last_depth_state` skipped the transition after something else
+    had moved the depth texture to a shader-read state.
+  - **Evidence:** 1,061,665 "Resource state (0xC0) is invalid for use as a depth-read"
+    messages in run D.
+  - **In game:** yes. Run E had **0** of these messages, and run G had 20 depth-related
+    `DrawInstanced` errors against 1.06 million before.
+- **#8 Finer windows over title memory on 32 GB PCs, and opt-in best fit for the texture
+  pool** (`shadow.rs`, `pool.rs`, `docs/research/allocators.md`).
+  - **Fix:** `VICTORY_WINDOW_KB=1024` and `VICTORY_WINDOW_TAILS=1` become the default at
+    32 GiB of RAM or less.
+  - **Evidence:** on a 16 GB PC this cut windows from 3,400 to 2,598 MB, and the slowest
+    tenth of seconds went from 3.7 to 11.9 fps. `VICTORY_POOL_FIT=best` stays off until
+    the pool stats show a gain.
+  - **Also:** fixes the racy `xasync` terminate test.
+  - **In game:** not yet on 32 GB.
+
+- **#7 Texture copies between different BC formats are left out** (`list.rs`).
+  - **Problem:** run B crashed because a host command list failed to Close
+    (0x80070057). The debug layer showed a `CopyTextureRegion` from BC3_TYPELESS into
+    BC7_TYPELESS, which D3D12 refuses. It reproduced twice at the same spot.
+  - **Fix:** such copies are skipped, logged, and counted in `BC_CLASHES`.
+  - **In game:** yes. Run D got past the crash point and finished. The skipped texture
+    keeps its old contents. Routing these copies through a buffer is a planned follow-up.
+- **#6 Upstream fixes for lists the driver refuses at Close** (`draw.rs`, `list.rs`,
+  `list/thin.rs`, `pipeline/host.rs`).
+  - **Fix:** ported from trustno1-coder/VIctory-NVIDIA:
+    - #2305: clear the host-list binding tracking when the list or its epoch changes;
+    - #2395: drop depth-stencil clears with no flags;
+    - #2531: clamp `NumRenderTargets` and clear unused `RTFormats`.
+  - **Evidence:** these weren't the cause of run B's crash (#7 was), but they fix real
+    ways to hit the same error.
+  - **In game:** in builds since run D.
+- **#5 Four upstream memory and pipeline-wait fixes** (`memguard.rs`, `residency.rs`,
+  `pipeline/*`, `apps/victory`).
+  - **Fix:** ported from trustno1-coder/VIctory-NVIDIA:
+    - #2392: the memory guard counts pagefile growth as commit left;
+    - #2508: pipeline workers are capped at 8 on 32 GB PCs;
+    - #2743: a deferred compile isn't counted as refused;
+    - #2580: compute and full-screen compile waits are capped at 50 ms, and compute
+      pipelines build on their own thread.
+  - **In game:** in builds since run D.
+- **#4 Out-of-memory pipeline compiles pause instead of failing for the run**
+  (`pipeline/make.rs`, `pipeline/refused.rs`, `memguard.rs`).
+  - **Problem:** in the 17:02 run, 580 pipelines were refused for good with 0x8007000e,
+    and more than 16,384 compiles were deferred. Private memory reached 30.2 GB with
+    0.1 GB of commit free, frames took 5 to 10 s, and the run ended in an AppHang.
+  - **Fix:**
+    - the driver's E_OUTOFMEMORY becomes a pause;
+    - waits end on paused pipelines;
+    - retries back off from 1 s to 16 s.
+  - **In game:** yes. Run A had a median of 26.3 fps against 2 fps before, 0
+    out-of-memory errors, 26 of 313 s under 10 fps, and closed normally. The page-file
+    and HAGS changes below were part of that run too.
+- **#3 CI fixes** (tests and `heap_sites/frame_users.rs`).
+  - **Fix:**
+    - the five shader GPU tests skip when no GPU is present;
+    - the bcpack reference oracle reads BC7 indices as the decoder does;
+    - the test-only `TESTED` offset table is written in decimal so the asset-policy
+      check passes.
+- **#2 Clippy and the diagnostics build are clean.** Warning fixes across the
+  workspace, the `--all-features` build compiles, and `rust-version` is 1.89.
+- **#1 Non-temporal AVX2 copies into CPU-cached send memory** (`host/send.rs`).
+  - **Fix:** with `VICTORY_SEND_WB=1`, copies of 4 KiB or more skip the CPU cache, to
+    protect the 9800X3D's L3. It is off by default. Ported from foxhound v0.8.1.
+  - **Also:** ports the card_steps test fix from upstream #2486.
+  - **In game:** not measured yet.
+
+### Settings on the test PC (not in the repo)
+
+- **Page file:** 7.7 GB before, which put the commit limit at 38.9 GB. It is now 32 GB,
+  growing to 64 GB, on C:, and the commit limit is 63.4 GB after a restart. This
+  together with #4 ended the commit wall.
+- **Hardware-accelerated GPU scheduling (HAGS):** turned on. With it on, `Play-MyRig`
+  also enables 2x frame generation and 84% texture room.
+- **Resizable BAR:** already on (16 GB BAR1, PCIe 5 x16). The bus test measured CPU
+  writes into BAR at 31.5 GB/s.
+- **Pipeline preload:** after a long session, run `victory.exe preload` (or PRELOAD
+  SHADERS in the F1 menu). A second preload grew the library from 1,684 to 2,383
+  pipelines.
+- **Memory switches** (`VICTORY_WINDOWS_BAR_MB=2048`, `VICTORY_SEND_BAR=1`,
+  `VICTORY_WC_BAR=1`, `VICTORY_RESIDENCY_HIGH=1`): run B with them had a 26.2 fps median
+  against 26.3 in run A, and went further into the game. They are not defaults.
