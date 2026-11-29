@@ -530,14 +530,18 @@ impl Tiled {
         let now = |level: u32| level < 32 && named & may & (1 << level) != 0;
         let first_packed = self.standard.len() as u32;
         // (subresource, tiles, the level if it has tiles of its own) to map now.
+        // Map the packed tail and coarser mips before the finest mip (level 0)
+        // so that if a heap cannot be created on a full card, the smallest
+        // levels get their tiles first and `first_shown` can show a valid
+        // coarser mip instead of `None`.
         let mut wanted: Vec<(u32, u32, Option<usize>)> = Vec::new();
-        for level in 0..first_packed {
+        if self.packed > 0 && !given.packed && (first_packed..self.levels).any(now) {
+            wanted.push((first_packed, self.packed, None));
+        }
+        for level in (0..first_packed).rev() {
             if !given.levels[level as usize] && now(level) {
                 wanted.push((level, self.standard[level as usize], Some(level as usize)));
             }
-        }
-        if self.packed > 0 && !given.packed && (first_packed..self.levels).any(now) {
-            wanted.push((first_packed, self.packed, None));
         }
         for (subresource, tiles, level) in wanted {
             let Some((heap, index, runs)) = take(device, tiles) else {
@@ -635,6 +639,30 @@ impl Tiled {
     pub(crate) fn given_bytes(&self) -> u64 {
         let given = self.given.lock().unwrap_or_else(|e| e.into_inner());
         given.runs.iter().map(|run| u64::from(run.2) * TILE).sum()
+    }
+
+    /// The bytes of tiles still needed by `levels` (a bit a level) that have
+    /// not been given yet.
+    pub(crate) fn missing_bytes(&self, levels: u32) -> u64 {
+        let levels = levels & self.every_level();
+        if levels == 0 {
+            return 0;
+        }
+        let given = self.given.lock().unwrap_or_else(|e| e.into_inner());
+        let first_packed = self.standard.len() as u32;
+        let mut tiles = 0u64;
+        for level in 0..first_packed.min(32) {
+            if levels & (1 << level) != 0 && !given.levels[level as usize] {
+                tiles += u64::from(self.standard[level as usize]);
+            }
+        }
+        if self.packed > 0
+            && !given.packed
+            && (first_packed..self.levels.min(32)).any(|level| levels & (1 << level) != 0)
+        {
+            tiles += u64::from(self.packed);
+        }
+        tiles * TILE
     }
 }
 
@@ -1593,5 +1621,31 @@ void look() {
         assert!(!changed && waiting);
         assert!(!tiled.has_tiles(0));
         assert_eq!(tiled.given_bytes(), 0);
+    }
+
+    #[test]
+    fn missing_bytes_counts_only_unallocated_requested_levels() {
+        let tiled = Tiled {
+            standard: vec![16, 4],
+            packed: 2,
+            levels: 4,
+            full: 22 * TILE,
+            given: Mutex::new(Given {
+                levels: vec![false, true],
+                packed: false,
+                runs: vec![(0, 0, 4)],
+            }),
+            shown: AtomicU32::new(1),
+            held: AtomicU32::new(1 << 1),
+            card: AtomicU32::new(0),
+            claimed: AtomicU32::new(0),
+        };
+        assert_eq!(tiled.given_bytes(), 4 * TILE);
+        // Level 1 is already given -> 0 missing bytes.
+        assert_eq!(tiled.missing_bytes(1 << 1), 0);
+        // Level 0 needs 16 tiles; packed levels (2 and 3) share 2 tiles once.
+        assert_eq!(tiled.missing_bytes(1 << 0), 16 * TILE);
+        assert_eq!(tiled.missing_bytes((1 << 2) | (1 << 3)), 2 * TILE);
+        assert_eq!(tiled.missing_bytes(0b1111), 18 * TILE);
     }
 }

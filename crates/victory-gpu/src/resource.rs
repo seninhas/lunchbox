@@ -2636,7 +2636,7 @@ pub(crate) fn copy_state(this: This) -> Option<(u8, u64, u64)> {
     let memory = r.data() as u64;
     let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
     Some(match made.as_ref() {
-        Some((host, _)) => (2, host.bytes, memory),
+        Some((host, _)) => (2, host.occupied_bytes(), memory),
         None => (u8::from(r.host.gone.load(Relaxed)), footprint(&r.desc).map_or(0, |f| f.size), memory),
     })
 }
@@ -3026,13 +3026,14 @@ pub(crate) fn let_go_idle() {
                 }
             };
             if let Some((host, _)) = gone {
+                let reclaimed = host.occupied_bytes();
                 r.host.gone.store(true, Relaxed);
                 KINDS[2].fetch_add(1, Relaxed);
-                KINDS[3].fetch_add(host.bytes, Relaxed);
+                KINDS[3].fetch_add(reclaimed, Relaxed);
                 STREAMED_OUT[0].fetch_add(1, Relaxed);
-                STREAMED_OUT[1].fetch_add(host.bytes, Relaxed);
+                STREAMED_OUT[1].fetch_add(reclaimed, Relaxed);
                 went += 1;
-                bytes += host.bytes;
+                bytes += reclaimed;
                 if first.is_none() {
                     first = Some(at);
                 }
@@ -3152,17 +3153,18 @@ pub(crate) fn let_go_idle() {
             }
         };
         if let Some((host, _)) = gone {
+            let reclaimed = host.occupied_bytes();
             r.host.gone.store(true, Relaxed);
             KINDS[2].fetch_add(1, Relaxed);
-            KINDS[3].fetch_add(host.bytes, Relaxed);
+            KINDS[3].fetch_add(reclaimed, Relaxed);
             went += 1;
-            bytes += host.bytes;
+            bytes += reclaimed;
             if first.is_none() {
                 first = Some(at);
             }
             if unmapped_only {
                 HOST_PRESSURE[0].fetch_add(1, Relaxed);
-                HOST_PRESSURE[1].fetch_add(host.bytes, Relaxed);
+                HOST_PRESSURE[1].fetch_add(reclaimed, Relaxed);
             }
             crate::host::retire(host);
         }
@@ -3533,7 +3535,7 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
         if let Some((host, _)) = made.as_ref()
             && std::sync::Arc::strong_count(host) == 1
         {
-            copies.push((at, stamp & 0xffff_ffff, host.bytes));
+            copies.push((at, stamp & 0xffff_ffff, host.occupied_bytes()));
             raws.insert(windows::core::Interface::as_raw(&host.texture) as usize, at);
         }
     }
@@ -3591,12 +3593,13 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
         };
         match outcome {
             Some(Some((host, _))) => {
+                let reclaimed = host.occupied_bytes();
                 KINDS[2].fetch_add(1, Relaxed);
-                KINDS[3].fetch_add(host.bytes, Relaxed);
+                KINDS[3].fetch_add(reclaimed, Relaxed);
                 SLOT_EVICT[0].fetch_add(1, Relaxed);
-                SLOT_EVICT[1].fetch_add(host.bytes, Relaxed);
+                SLOT_EVICT[1].fetch_add(reclaimed, Relaxed);
                 n += 1;
-                bytes += host.bytes;
+                bytes += reclaimed;
                 crate::host::retire(host);
             }
             Some(None) => {
@@ -3705,7 +3708,7 @@ pub(crate) fn unmapped_holders() -> [u64; 16] {
         if !seen.is_multiple_of(EVERY) || crate::texture::committed(r.data().cast_const(), 1) {
             continue;
         }
-        let bytes = host.bytes * EVERY;
+        let bytes = host.occupied_bytes() * EVERY;
         let mut add = |i: usize| {
             c[2 * i] += EVERY;
             c[2 * i + 1] += bytes;
@@ -3838,8 +3841,9 @@ pub(crate) fn census() -> [u64; 10] {
         match made.as_ref() {
             Some((host, twin)) => {
                 let kind = if host.filled { 4 } else { 0 };
+                let occupied = host.occupied_bytes();
                 count[kind] += 1;
-                count[kind + 1] += host.bytes + twin.as_ref().map_or(0, |t| t.colour.bytes);
+                count[kind + 1] += occupied + twin.as_ref().map_or(0, |t| t.colour.bytes);
                 count[7] += twin.as_ref().map_or(0, |t| t.colour.bytes);
                 let placed = r.host.placed.load(std::sync::atomic::Ordering::Relaxed);
                 if placed {
@@ -3850,9 +3854,9 @@ pub(crate) fn census() -> [u64; 10] {
                     // Its first page: a texture's smallest mips lie there,
                     // and are mapped first and unmapped last.
                     if placed_filled.is_multiple_of(EVERY) && !crate::texture::committed(r.data().cast_const(), 1) {
-                        count[8] += host.bytes * EVERY;
+                        count[8] += occupied * EVERY;
                         if crate::host::references(&host.texture) > 1 {
-                            count[9] += host.bytes * EVERY;
+                            count[9] += occupied * EVERY;
                         }
                     }
                 }
@@ -3889,6 +3893,10 @@ fn host_bytes(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) ->
 impl HostTexture {
     pub(crate) fn flags(&self) -> u32 {
         self.flags
+    }
+
+    pub(crate) fn occupied_bytes(&self) -> u64 {
+        self.tiled.as_ref().map_or(self.bytes, crate::tiles::Tiled::given_bytes)
     }
 
     fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, state: u32) -> HostTexture {
@@ -4277,7 +4285,10 @@ impl OnDemand {
         let Some(tiled) = &self.0.tiled else {
             return false;
         };
-        let (changed, waiting) = tiled.uploaded(&self.0.texture, held, room(crate::host::host().and_then(|h| h.video_memory())));
+        let video = crate::host::host().and_then(|h| h.video_memory());
+        let reserve = tiled.missing_bytes(held);
+        let has_room = room(video) || (reserve > 0 && room_for_first_upload(video, reserve));
+        let (changed, waiting) = tiled.uploaded(&self.0.texture, held, has_room);
         if changed {
             crate::descriptor::host::levels_changed(memory);
         }
