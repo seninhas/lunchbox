@@ -2630,10 +2630,15 @@ impl State {
             } else {
                 DEPTH_WRITE
             };
-            if state != self.last_depth_state {
-                crate::list::ensure_state(list, self.depth as This, state);
-                self.last_depth_state = state;
-            }
+            // Asked of the list at every draw, not skipped when this state
+            // was set last: a draw between (or a texture this draw reads)
+            // can move the same texture to the shader read states, and the
+            // skipped move left it there for the depth test. The debug layer
+            // said so about a million times in ten minutes ("Resource state
+            // (0xC0 ...) is invalid for use as a depth-read", DrawInstanced).
+            // The list's own record makes the ask cheap when nothing moved.
+            crate::list::ensure_state(list, self.depth as This, state);
+            self.last_depth_state = state;
         }
         true
     }
