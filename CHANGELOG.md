@@ -8,7 +8,20 @@ DLSS Quality, launched with `Play-MyRig.cmd`.
 
 ## 2026-11-29
 
-### Waiting to merge
+### Not merged
+
+- **#10 Card-memory copies no longer left in COPY_DEST** (`host.rs`, `host/send.rs`). **Draft:
+  did not fix it.**
+  - **Problem:** the debug layer logged 0x400 (COPY_DEST) errors: about 190,000 in run E,
+    as root shader resource and copy source.
+  - **Fix tried:** move the prelude's `shadow.buffer` to COMMON when no hash pass reads it.
+  - **Evidence:** run G still had 127,392 such errors in 301 s, against 189,524 in 338 s in
+    run E, the same rate within noise. Of those, 70,855 are "promoted from COMMON state",
+    meaning a copy and then a root SRV read in the same list with no barrier between, and
+    56,537 are "assumed at first use". So the cross-list prelude case isn't the source.
+    The real fix is a barrier between a copy and a root-view read within one list.
+
+### Merged
 
 - **#11 Play-MyRig turns on sampled-texture eviction for 16 GB cards** (`scripts/play-rig.ps1`).
   - **Problem:** eviction freed nothing. About 18,600 of 47,000 idle textures were held by
@@ -27,16 +40,6 @@ DLSS Quality, launched with `Play-MyRig.cmd`.
     Run B was on 4b0fd6a and run F on e5d3fa3 plus #9, so not all of the gain comes from
     this switch.
   - **In game:** yes. Run F was called a notable improvement. Watch foliage for flicker.
-- **#10 Card-memory copies no longer left in COPY_DEST** (`host.rs`, `host/send.rs`). **Draft:
-  did not fix it.**
-  - **Problem:** the debug layer logged 0x400 (COPY_DEST) errors: about 190,000 in run E,
-    as root shader resource and copy source.
-  - **Fix tried:** move the prelude's `shadow.buffer` to COMMON when no hash pass reads it.
-  - **Evidence:** run G still had 127,392 such errors in 301 s, against 189,524 in 338 s in
-    run E, the same rate within noise. Of those, 70,855 are "promoted from COMMON state",
-    meaning a copy and then a root SRV read in the same list with no barrier between, and
-    56,537 are "assumed at first use". So the cross-list prelude case isn't the source.
-    The real fix is a barrier between a copy and a root-view read within one list.
 - **#9 Depth texture asked for its state at every draw** (`draw.rs`).
   - **Problem:** a cached `last_depth_state` skipped the transition after something else
     had moved the depth texture to a shader-read state.
@@ -53,8 +56,6 @@ DLSS Quality, launched with `Play-MyRig.cmd`.
     the pool stats show a gain.
   - **Also:** fixes the racy `xasync` terminate test.
   - **In game:** not yet on 32 GB.
-
-### Merged
 
 - **#7 Texture copies between different BC formats are left out** (`list.rs`).
   - **Problem:** run B crashed because a host command list failed to Close
