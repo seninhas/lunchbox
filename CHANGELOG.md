@@ -18,8 +18,9 @@ Ported from upstream and its forks for the next run. Merge after a run on the te
   - **Fix:** 393,216 dynamic descriptor slots on a capped host (262,144 dropped up to
     1,900 draws in 5 s), render-target aliasing off (`VICTORY_ALIAS_TARGETS=1` to turn on),
     plain next-fit slot scan (`VICTORY_SLOTS_BITMAP=1` for the bitmap), idle list trimming
-    restored, wave64 folding off (`VICTORY_WAVE_FOLDED=1`), UI pool for 1440p, prompts
-    follow F1, pad record and replay.
+    restored, wave64 folding off (`VICTORY_WAVE_FOLDED=1`), UI pool for 1440p, pad record
+    and replay. Upstream's change to show Xbox prompts by default is left out: keyboard
+    keys stay the default prompts, as before (`VICTORY_PROMPTS=gamepad` for Xbox ones).
 - **#14 First texture uploads admitted when their missing tiles fit** (`resource.rs`,
   `tiles.rs`, `shadow.rs`; upstream #2986 and #2940).
   - **Problem:** textures missing in the iguana and car montage with the budget full at
