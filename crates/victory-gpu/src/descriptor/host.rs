@@ -450,7 +450,26 @@ fn note_before(index: u32, was: u64, by: &'static str) {
     }
 }
 
-/// A 1x1 gray texture, in the place of one that is not there yet.
+/// The alpha of [`neutral`], 0 to 255: `VICTORY_STAND_IN_ALPHA`, 128 (half) unless set.
+/// At half, a leaf or a bush whose texture is not there yet passes its
+/// alpha test and is drawn as a flat gray card, which the sun makes white;
+/// at 0 it is left out until its texture comes. Opaque surfaces do not read it.
+fn stand_in_alpha() -> u8 {
+    static ALPHA: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *ALPHA.get_or_init(|| {
+        let alpha = stand_in_alpha_from(std::env::var("VICTORY_STAND_IN_ALPHA").ok().as_deref());
+        tracing::info!(alpha, "stand-in for textures not there yet: gray, this alpha (VICTORY_STAND_IN_ALPHA)");
+        alpha
+    })
+}
+
+/// [`stand_in_alpha`] for a value of `VICTORY_STAND_IN_ALPHA`.
+fn stand_in_alpha_from(value: Option<&str>) -> u8 {
+    value.and_then(|v| v.trim().parse().ok()).unwrap_or(0x80)
+}
+
+/// A 1x1 gray texture, in the place of one that is not there yet. Its
+/// alpha is [`stand_in_alpha`].
 fn neutral() -> Option<&'static ID3D12Resource> {
     static TEXTURE: std::sync::OnceLock<Option<ID3D12Resource>> = std::sync::OnceLock::new();
     TEXTURE
@@ -462,6 +481,7 @@ fn neutral() -> Option<&'static ID3D12Resource> {
             // waited for before what it names goes.
             unsafe {
                 std::ptr::write_bytes(data, 0x80, 256);
+                data.add(3).write(stand_in_alpha());
                 let mut made: Option<ID3D12Resource> = None;
                 device
                     .CreateCommittedResource(
@@ -7492,6 +7512,16 @@ mod tests {
         assert_eq!(view(5, u32::MAX, 5.5), (2, u32::MAX, 2.5));
         // (Two levels the copy has not.)
         assert_eq!(view(1, 4, 0.0), (0, 2, 0.0));
+    }
+
+    /// The stand-in's alpha is half unless `VICTORY_STAND_IN_ALPHA` says 0 to 255.
+    #[test]
+    fn the_stand_in_alpha_is_half_unless_set() {
+        assert_eq!(stand_in_alpha_from(None), 0x80);
+        assert_eq!(stand_in_alpha_from(Some("0")), 0);
+        assert_eq!(stand_in_alpha_from(Some(" 255 ")), 255);
+        assert_eq!(stand_in_alpha_from(Some("256")), 0x80);
+        assert_eq!(stand_in_alpha_from(Some("half")), 0x80);
     }
 
     /// 2D textures and arrays have a neutral stand-in, others a null view.
