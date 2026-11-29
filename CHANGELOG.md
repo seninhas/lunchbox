@@ -67,6 +67,15 @@ stable 10 s after the boat. Play-MyRig now sets `VICTORY_STAND_IN_ALPHA=0` by it
     `VICTORY_DECODE_1C8=1`, the first 16 calls and every power of two after log the decoded
     state and a running count of the reasons. 11 unit tests. It is in victory-gpu, so
     shader caches are not rebuilt.
+- **#25 Explicit LOD kept in 2D array gathers** (`victory-shader` `lower.rs`; upstream
+  #3369).
+  - **Problem:** a gather from a 2D array texture with an explicit level read its four
+    texels from level 0, and the array layer could be lost. NVIDIA and WARP also rounded
+    slice ties differently.
+  - **Fix:** read the four texels from the requested level, keep the layer in each load,
+    and resolve slice ties explicitly after clamping. New GPU readback tests cover mips,
+    layers, offsets, A16 and NSA. The test harness got a 2D array view.
+  - Not yet run on the test PC.
 
 - **#22 Play-MyRig turns on the texture queue index** (`scripts/play-rig.ps1`).
   - **Problem:** every pass over the texture queue scans all 25,000 to 33,000 queued
