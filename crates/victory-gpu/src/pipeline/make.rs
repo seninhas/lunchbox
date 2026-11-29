@@ -1313,6 +1313,7 @@ impl Queue {
         Some(prev == NOT_QUEUED)
     }
 
+    #[allow(dead_code)] // nothing calls it at present; kept for the code that will
     fn pop(&mut self, screens_only: bool, slow_limit: usize) -> Option<Arc<Pending>> {
         self.pop_in(screens_only, false, slow_limit)
     }
