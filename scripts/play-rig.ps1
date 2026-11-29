@@ -482,6 +482,12 @@ function Get-RigSettings($rig) {
     $switchSet.VICTORY_STAND_IN_ALPHA = '0'
     $why.Add('VICTORY_STAND_IN_ALPHA=0 : leaves whose texture is not there yet are left out instead of drawn as white cards')
 
+    # The texture queue scans every queued slot (25,000 to 33,000) under its lock on each pass; the index keeps them
+    # grouped by the frame they are due and visits only those. Upstream A/B on an RTX 3060: the time held taking the
+    # due slots fell from 75 to 41 ms per 5 s, the longest frame from 641 to 269 ms. -Set VICTORY_DUE_INDEX=0 turns it off.
+    $switchSet.VICTORY_DUE_INDEX = '1'
+    $why.Add('VICTORY_DUE_INDEX=1 : the texture queue visits only the slots due this frame instead of all of them')
+
     if ($Fps -gt 0) { $o.Fps = $Fps; $why.Add("frame cap $Fps") }
     elseif ($rig.Gpu.Refresh -ge 100) { $why.Add("no frame cap: a $($rig.Gpu.Refresh) Hz monitor is above anything the layer renders") }
 

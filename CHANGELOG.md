@@ -39,10 +39,7 @@ stable 10 s after the boat. Play-MyRig now sets `VICTORY_STAND_IN_ALPHA=0` by it
 - **#19 Sampled wakes keep to their heap** (`descriptor.rs`, `sampled.rs`; upstream #3124).
   A wake for a slot that sampled eviction put back carries its heap's id, so a new heap
   at a reused address is not woken in its place.
-
-### Open
-
-- **#21 Buffers named for the debug layer** (`host.rs`). Diagnostics only.
+- **#21 Buffers named for the debug layer** (`host.rs`). Diagnostics only. Merged.
   - **Problem:** the 0x400 COPY_DEST errors (127,392 in run G) name buffers only by
     address, so it is not clear which buffers the copy in `host/place.rs` `place_copy`
     and the root shader-resource read in the same list are about. The names the layer
@@ -50,6 +47,27 @@ stable 10 s after the boat. Play-MyRig now sets `VICTORY_STAND_IN_ALPHA=0` by it
     device-removed data on.
   - **Change:** with `VICTORY_D3D12_DEBUG=1` in a diagnostics build, they are set too.
     No barrier changes. Release builds are unchanged.
+
+### Open
+
+- **#22 Play-MyRig turns on the texture queue index** (`scripts/play-rig.ps1`).
+  - **Problem:** every pass over the texture queue scans all 25,000 to 33,000 queued
+    slots under its lock, even when few of them are due.
+  - **Change:** Play-MyRig sets `VICTORY_DUE_INDEX=1`, which keeps the same queue entries
+    grouped by the frame they are due and visits only those due. It was already in the
+    code, off by default. Upstream's A/B on an RTX 3060 12 GB: the time held taking the
+    due slots per 5 s fell from 75 to 41 ms median, and the longest frame from 641 to
+    269 ms. `-Set VICTORY_DUE_INDEX=0` turns it off. Not yet run on the test PC.
+  - **Source:** a research write-up (2026-11-29) said the queue was a `BTreeMap` and was
+    the main lock stall. On main it is already a flat array of 32-byte entries, so the
+    rewrite it proposed is not needed; the index is the part that still applies.
+  - **Checked and not taken from the same write-up:** its pool fix for levels on demand
+    (main already keeps reserved textures out of the pool), scatter-map coalescing (main
+    already maps one view per run of consecutive pages), and its barrier and BAR steps
+    (#10 did not help; run B showed no gain from BAR). What it did not say: with
+    `VICTORY_LEVELS_ON_DEMAND=1`, `held_only()` turns off for every texture, so textures
+    are uploaded whole from level 0. That is the likely reason for the larger uploads,
+    and why levels on demand stays off on this card.
 
 ### Not merged
 
