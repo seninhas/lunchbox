@@ -8,9 +8,10 @@ DLSS Quality, launched with `Play-MyRig.cmd`.
 
 ## 2026-11-29
 
-### Open, not tested in game
+### Merged after run Q
 
-Ported from upstream and its forks. Each PR sits on main on its own.
+Run Q (#14 to #19 with `VICTORY_STAND_IN_ALPHA=0`): the montage was textured, no hang,
+stable 10 s after the boat. Play-MyRig now sets `VICTORY_STAND_IN_ALPHA=0` by itself (#20).
 
 - **#14 First texture uploads admitted when their missing tiles fit** (`resource.rs`,
   `tiles.rs`, `shadow.rs`; upstream #2986 and #2940).

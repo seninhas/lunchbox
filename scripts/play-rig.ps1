@@ -475,6 +475,13 @@ function Get-RigSettings($rig) {
         $why.Add(("VICTORY_SAMPLED_EVICT=1 : a {0:N0} GB card ran its texture room full; eviction may take textures no shader read lately" -f ($rig.Gpu.VramMB / 1024)))
     }
 
+    # A texture with no host copy yet is drawn with a gray stand-in; at half alpha an alpha-tested leaf passes its
+    # test and shows as a white card (the bushes by the motel sign in run P, 2026-11-29). At 0 such leaves are left
+    # out until their texture comes; run Q had the montage textured with no hang. -Set VICTORY_STAND_IN_ALPHA=128
+    # gives the old stand-in back.
+    $switchSet.VICTORY_STAND_IN_ALPHA = '0'
+    $why.Add('VICTORY_STAND_IN_ALPHA=0 : leaves whose texture is not there yet are left out instead of drawn as white cards')
+
     if ($Fps -gt 0) { $o.Fps = $Fps; $why.Add("frame cap $Fps") }
     elseif ($rig.Gpu.Refresh -ge 100) { $why.Add("no frame cap: a $($rig.Gpu.Refresh) Hz monitor is above anything the layer renders") }
 
