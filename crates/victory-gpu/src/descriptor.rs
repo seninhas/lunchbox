@@ -8,6 +8,9 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use crate::object::{self, DESCRIPTOR_HEAP, E_INVALIDARG, HRESULT, Iid, Object, Table, This, guid};
+#[cfg(windows)]
+use crate::sampled::SampledHeap;
+
 use crate::resource::{Memory, PAGEABLE_IIDS};
 
 #[cfg(windows)]
@@ -1341,6 +1344,7 @@ impl Drop for Heap {
         }
         crate::heap_hooks::let_go(self.start);
         if let Some(Some(host)) = self.host.get() {
+            crate::sampled::retire(SampledHeap { at, id: host.id() });
             crate::memory::release_heap(std::ptr::from_ref(host) as usize);
         }
     }
@@ -2149,9 +2153,9 @@ pub(crate) fn evictable_slots(
     raws: &std::collections::HashMap<usize, usize>,
     frame: u64,
     cutoff: u64,
-) -> (std::collections::HashMap<usize, Vec<(usize, u32, bool)>>, u64, u64, Vec<usize>) {
+) -> (std::collections::HashMap<usize, Vec<(SampledHeap, u32, bool)>>, u64, u64, Vec<usize>) {
     let set: std::collections::HashSet<usize> = raws.keys().copied().collect();
-    let mut by_texture: std::collections::HashMap<usize, Vec<(usize, u32, bool)>> = std::collections::HashMap::new();
+    let mut by_texture: std::collections::HashMap<usize, Vec<(SampledHeap, u32, bool)>> = std::collections::HashMap::new();
     let mut blocked = std::collections::HashSet::new();
     // Blocked for another reason than being picked by index.
     let mut other = std::collections::HashSet::new();
@@ -2173,7 +2177,7 @@ pub(crate) fn evictable_slots(
                     sampled.insert(raw);
                 }
                 if ok || indexed {
-                    by_texture.entry(raw).or_default().push((at, index, indexed));
+                    by_texture.entry(raw).or_default().push((SampledHeap { at, id: host.id() }, index, indexed));
                 }
                 if !ok {
                     blocked.insert(raw);
@@ -2209,9 +2213,10 @@ pub(crate) fn evictable_slots(
 /// thread meanwhile ([`HostHeap::texture_slot_evicted`]): then the texture is
 /// in use and its host copy must stay. Called before the host copy is let go.
 #[cfg(windows)]
-pub(crate) fn evict_slots(resource: usize, slots: &[(usize, u32, bool)]) -> (u64, bool) {
+pub(crate) fn evict_slots(resource: usize, slots: &[(SampledHeap, u32, bool)]) -> (u64, bool) {
     let (mut n, mut busy) = (0, false);
-    for &(at, index, indexed) in slots {
+    for &(owner, index, indexed) in slots {
+        let at = owner.at;
         // (The heap stays while the lock is held: `mirror`.)
         let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
         if !heaps.iter().any(|&(_, _, h)| h == at) {
@@ -2222,15 +2227,18 @@ pub(crate) fn evict_slots(resource: usize, slots: &[(usize, u32, bool)]) -> (u64
         let (Some(handle), Some(Some(host))) = (heap.handle(index), heap.host.get()) else {
             continue;
         };
+        if host.id() != owner.id {
+            continue;
+        }
         let Some(evicted) = host.texture_slot_evicted(index) else {
             busy = true;
             continue;
         };
         if evicted {
-            drop(heaps);
             if indexed {
-                crate::sampled::evicted(at, index);
+                crate::sampled::evicted(owner, index);
             }
+            drop(heaps);
             let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
             let handles = waiting.entry(resource).or_default();
             if !handles.contains(&handle) {
@@ -2246,16 +2254,20 @@ pub(crate) fn evict_slots(resource: usize, slots: &[(usize, u32, bool)]) -> (u64
 /// eviction, was read by a shader since (`crate::sampled`): queued again
 /// ([`HostHeap::texture_slot_sampled_again`]) if the heap is still there.
 #[cfg(windows)]
-pub(crate) fn sampled_again(at: usize, index: u32) {
-    // (The heap stays while the lock is held: `mirror`.)
-    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    if !heaps.iter().any(|&(_, _, h)| h == at) {
-        return;
+pub(crate) fn sampled_again(owner: SampledHeap, index: u32) -> bool {
+    with_heap(owner.at, |heap| {
+        let Some(Some(host)) = heap.host.get() else { return false };
+        deliver_sampled(owner, host.id(), || host.texture_slot_sampled_again(index))
+    }).unwrap_or(false)
+}
+
+#[cfg(windows)]
+pub(super) fn deliver_sampled(owner: SampledHeap, live_id: u64, queue: impl FnOnce()) -> bool {
+    if owner.id != live_id {
+        return false;
     }
-    // SAFETY: a registered heap, live while the lock is held.
-    if let Some(Some(host)) = unsafe { &*(at as *const Heap) }.host.get() {
-        host.texture_slot_sampled_again(index);
-    }
+    queue();
+    true
 }
 
 fn record(handle: u64, view: View) {
