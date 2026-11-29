@@ -47,10 +47,7 @@ stable 10 s after the boat. Play-MyRig now sets `VICTORY_STAND_IN_ALPHA=0` by it
     device-removed data on.
   - **Change:** with `VICTORY_D3D12_DEBUG=1` in a diagnostics build, they are set too.
     No barrier changes. Release builds are unchanged.
-
-### Open
-
-- **#22 Play-MyRig turns on the texture queue index** (`scripts/play-rig.ps1`).
+- **#22 Play-MyRig turns on the texture queue index** (`scripts/play-rig.ps1`). Merged.
   - **Problem:** every pass over the texture queue scans all 25,000 to 33,000 queued
     slots under its lock, even when few of them are due.
   - **Change:** Play-MyRig sets `VICTORY_DUE_INDEX=1`, which keeps the same queue entries
@@ -68,6 +65,24 @@ stable 10 s after the boat. Play-MyRig now sets `VICTORY_STAND_IN_ALPHA=0` by it
     `VICTORY_LEVELS_ON_DEMAND=1`, `held_only()` turns off for every texture, so textures
     are uploaded whole from level 0. That is the likely reason for the larger uploads,
     and why levels on demand stays off on this card.
+
+### Open
+
+- **#23 Card copies of title buffers put back in COMMON after a copy** (`host/place.rs`).
+  **Unverified until a run confirms it.**
+  - **Problem:** run S traced all 203,397 debug-layer COPY_DEST errors to "title buffer ...
+    on the card": 121,848 at a root shader-resource read and 81,549 at a copy that reads
+    the buffer, later in the same list than a copy that wrote it.
+  - **Cause:** `place_copy` writes those buffers mid-list and, on its default path (no
+    `VICTORY_NARROW_BARRIERS`), orders the copy only with global enhanced barriers. Those
+    do not change a buffer's legacy state, so the copy's implicit promotion from COMMON
+    to COPY_DEST stays for the rest of the list.
+  - **Fix:** after the copy, a legacy transition COPY_DEST to COMMON on the destination,
+    so later reads promote it again. When the source is the same buffer, it also goes
+    from COPY_SOURCE to COPY_DEST between its two copies. The global barriers stay as
+    they were, and the narrowed path is unchanged. `VICTORY_PLACE_COMMON=0` turns it off.
+  - **What to check:** the COPY_DEST error count with `VICTORY_D3D12_DEBUG=1`, plus no
+    hang at the plane or the montage and that victory.exe still closes.
 
 ### Not merged
 

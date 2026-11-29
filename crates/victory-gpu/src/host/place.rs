@@ -45,6 +45,22 @@ pub(super) fn on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_COPIES_IN_PLACE").is_none_or(|v| v != "0"))
 }
 
+/// Whether [`HostList::place_copy`], on its path without narrowed barriers,
+/// also puts the host copy it writes back in the legacy `COMMON` state
+/// (`VICTORY_PLACE_COMMON=0`: not, as before).
+///
+/// That path orders the copy with global enhanced barriers, which do not
+/// change a buffer's legacy state. The copy promotes the destination from
+/// `COMMON` to `COPY_DEST`, and the buffer stays there for the rest of the
+/// list: run S (2026-11-29) had all 203,397 debug-layer COPY_DEST errors on
+/// "title buffer ... on the card" copies, 121,848 at a root shader-resource
+/// read and 81,549 at a copy that reads it, later in the same list.
+/// A transition back to `COMMON` lets those reads promote it again.
+pub(crate) fn back_to_common() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PLACE_COMMON").is_none_or(|v| v != "0"))
+}
+
 /// The most bytes copied out of memory shaders do not write.
 const MOST: usize = 8 << 20;
 
@@ -606,6 +622,15 @@ impl HostList {
                             }
                         } else {
                             crate::barstat::rb(&self.list, &[transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                            // The first copy promoted the host copy to a
+                            // read state; the second writes it.
+                            if back_to_common() {
+                                crate::barstat::rb(&self.list, &[transition(
+                                    &to.buffer,
+                                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                    D3D12_RESOURCE_STATE_COPY_DEST,
+                                )]);
+                            }
                             wait_for_all(host, &self.list);
                         }
                         self.list.CopyBufferRegion(&to.buffer, at, &between, 0, len as u64);
@@ -649,8 +674,18 @@ impl HostList {
                 unsafe { wait_for_all(host, &self.list) };
             }
         } else {
-            // SAFETY: an open list.
-            unsafe { wait_for_all(host, &self.list) };
+            // SAFETY: an open list; a live destination buffer, which the copy
+            // above promoted to `COPY_DEST` ([`back_to_common`]).
+            unsafe {
+                if back_to_common() {
+                    crate::barstat::rb(&self.list, &[transition(
+                        &to.buffer,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        D3D12_RESOURCE_STATE_COMMON,
+                    )]);
+                }
+                wait_for_all(host, &self.list);
+            }
         }
         STATS[0].fetch_add(1, Ordering::Relaxed);
         STATS[1].fetch_add(len as u64, Ordering::Relaxed);
