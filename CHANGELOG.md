@@ -8,7 +8,32 @@ DLSS Quality, launched with `Play-MyRig.cmd`.
 
 ## 2026-11-29
 
+### Open, not tested in game
+
+Ported from upstream and its forks. Each PR sits on main on its own.
+
+- **#14 First texture uploads admitted when their missing tiles fit** (`resource.rs`,
+  `tiles.rs`, `shadow.rs`; upstream #2986 and #2940).
+  - **Problem:** textures missing in the iguana and car montage with the budget full at
+    12.3 GB and 14,000 to 18,000 new textures asked for every 5 s.
+  - **Fix:** count only tiles actually given, admit a first upload whose missing tiles
+    fit, map the packed tail and coarse mips before level 0, and credit free pool block
+    space up to the real budget margin.
+- **#15 Busy slots kept on eviction; no address-space walk in release** (`resource.rs`,
+  `procmem.rs`; upstream #2877). `VICTORY_PROCESS_MEMORY=1` turns the walk back on.
+- **#16 card_steps speedups** (`host/card_steps.rs`, `descriptor.rs`; upstream #2812 from
+  foxhound PR #36). Pruned dependency scans and batched constant slot writes.
+
 ### Not merged
+
+- **#13 Upstream hotfixes** (8 commits from trustno1-coder main since 829188e). **Closed.**
+  - **Tried:** 393,216 dynamic descriptor slots, render-target aliasing off, the plain
+    next-fit slot scan, idle list trimming and scratch release at landing, wave64 folding
+    off, the 1440p UI pool, pad record and replay.
+  - **Evidence:** in runs H to O it hung the GPU at the plane and in the car montage, and
+    victory.exe could not be closed. #14 and #16 were cleared in that bisect, as were the
+    scratch-release and dynamic-slot switches on their own. Restoring its other switches
+    gave a white screen. Its prompt change also hid the keyboard prompts.
 
 - **#10 Card-memory copies no longer left in COPY_DEST** (`host.rs`, `host/send.rs`). **Draft:
   did not fix it.**
