@@ -1277,6 +1277,52 @@ fn unlike(dst: This, src: This) -> bool {
     unlike
 }
 
+/// The block-compressed family of a DXGI format (BC1 to BC7, typeless and
+/// typed alike), or `None` for any other format.
+#[cfg(windows)]
+fn bc_family(format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT) -> Option<u32> {
+    match format.0 {
+        70..=72 => Some(1),
+        73..=75 => Some(2),
+        76..=78 => Some(3),
+        79..=81 => Some(4),
+        82..=84 => Some(5),
+        94..=96 => Some(6),
+        97..=99 => Some(7),
+        _ => None,
+    }
+}
+
+/// Whether a texture to texture copy is between two block-compressed
+/// families the host does not copy between (BC3 into BC7: same 16-byte
+/// blocks, which the console copies, but the D3D12 runtime refuses them, and
+/// the list then fails to close: "a host command list did not close
+/// (0x80070057)", the game ended). Such copies are left out and counted
+/// (logged once with the formats); the destination keeps what it held.
+#[cfg(windows)]
+fn bc_clash(
+    src: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+    dst: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+) -> bool {
+    let clash = matches!((bc_family(src), bc_family(dst)), (Some(a), Some(b)) if a != b);
+    if clash {
+        let n = BC_CLASHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n == 1 || n.is_power_of_two() {
+            tracing::warn!(
+                src = src.0,
+                dst = dst.0,
+                so_far = n,
+                "a texture copy between block-compressed formats the host does not copy between is left out (the list would fail to close)"
+            );
+        }
+    }
+    clash
+}
+
+/// Copies left out by [`bc_clash`], since the start.
+#[cfg(windows)]
+static BC_CLASHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Copies left out because both sides were one host texture
 /// ([`copy_resource`], [`copy_texture_region`]), since the start.
 #[cfg(windows)]
@@ -1504,6 +1550,9 @@ extern "system" fn copy_texture_region(
         let mut from = src;
         // Both sides are the same subresource of one host texture (set below).
         let mut same = false;
+        // The source texture's host format (none for a footprint), for
+        // [`bc_clash`].
+        let mut src_format = None;
         let _upload; // keeps the source alive while this call records it
         #[cfg(feature = "diagnostics")]
         let mut read = None;
@@ -1555,6 +1604,8 @@ extern "system" fn copy_texture_region(
             if !same {
                 ensure_state(list, src.resource, COPY_SOURCE);
             }
+            // SAFETY: a live texture.
+            src_format = Some(unsafe { texture.GetDesc() }.Format);
             from.resource = texture.as_raw().cast_const().cast();
         }
         #[cfg(feature = "diagnostics")]
@@ -1638,18 +1689,22 @@ extern "system" fn copy_texture_region(
         }
         const _: () =
             assert!(size_of::<CopyLocation>() == size_of::<D3D12_TEXTURE_COPY_LOCATION>());
-        // SAFETY: an open list; both locations in the host's layout, naming
-        // live resources; the box is the title's (same layout).
-        unsafe {
-            list.list.CopyTextureRegion(
-                (&raw const to_location).cast(),
-                x,
-                y,
-                z,
-                (&raw const from).cast(),
-                host_box,
-            )
-        };
+        // SAFETY: a live texture.
+        let clash = src_format.is_some_and(|f| bc_clash(f, unsafe { to.GetDesc() }.Format));
+        if !clash {
+            // SAFETY: an open list; both locations in the host's layout, naming
+            // live resources; the box is the title's (same layout).
+            unsafe {
+                list.list.CopyTextureRegion(
+                    (&raw const to_location).cast(),
+                    x,
+                    y,
+                    z,
+                    (&raw const from).cast(),
+                    host_box,
+                )
+            };
+        }
         // Views placed over the destination before this copy have resources
         // of their own (`crate::resource::placed_twins`): they get the copy too.
         let dst_levels = crate::resource::texture_memory(dst.resource).map_or(1, |(_, d)| {
@@ -1669,6 +1724,10 @@ extern "system" fn copy_texture_region(
                 crate::resource::want_level(twin, 0);
             }
             let Some(other) = crate::resource::host_resource(twin) else { continue };
+            // SAFETY: a live texture.
+            if src_format.is_some_and(|f| bc_clash(f, unsafe { other.GetDesc() }.Format)) {
+                continue;
+            }
             crate::texture::host_written(twin);
             crate::texture::host_write_listed(list, twin);
             ensure_state(list, twin, COPY_DEST);
