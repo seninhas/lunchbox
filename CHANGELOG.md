@@ -45,6 +45,32 @@ DLSS Quality, launched with `Play-MyRig.cmd`.
     (parallel small copies, which conflicts with our `host/send.rs`).
   - **What to check:** an A/B against main in the same scenes: fps in the montage and
     on the boat, frame time, no new hang, and no stale or corrupt textures.
+- **Back watch: which shader-written buffers the CPU never touches** (`backwatch.rs`,
+  `shadow.rs`). Off by default; unverified on the test PC.
+  - **Why:** another developer reports the gap to 30 fps in the city is the copy-back of
+    what shaders write into title buffers, and that the title never reads most of it.
+    Of 105 buffers they watched, 64 were never touched after startup, including the ones
+    carrying most of the copy-back. With the copy-back off, the city held 30 fps.
+  - **Where main stands:** `VICTORY_WC_NO_BACK=1` (on in `victory play`) already leaves
+    write-combined buffers of 1 MiB or more on the card. The other buffers are still
+    copied back, and nothing says whether the CPU reads them.
+  - **Detector (`VICTORY_BACK_WATCH=1`):** twice a second each buffer shaders write (64 KiB
+    or more, `VICTORY_BACK_WATCH_MIN_KB`) has its pages taken out of the working set and
+    then asked about. A page that came back was touched; pages our own copy-back wrote
+    are left out. No protection changes and no data moves. Every 10 s a line gives the
+    MB a second declared written in untouched, skipped and in-use buffers, plus the 12
+    buffers that took the most. A buffer touched in 3 checks is no longer watched.
+  - **Switch (`VICTORY_UNREAD_NO_BACK=1`, turns the detector on too):** a buffer untouched
+    for 40 checks in a row (20 s, `VICTORY_UNREAD_NO_BACK_AFTER`) is no longer copied back.
+    If it is touched later, its copy-back comes back for good and a warning names it.
+  - **Risk:** a touch is seen up to half a second late, so a read in that time gets older
+    bytes, and what shaders wrote while the copy-back was off reaches title memory only
+    when they write it again. A page the CPU writes goes up whole and takes back what
+    shaders wrote in it. These are the same risks `VICTORY_WC_NO_BACK` takes.
+  - **What to check:** a run with `VICTORY_BACK_WATCH=1` alone first, to see how many MB
+    a second go to untouched buffers. If that is large, a run with
+    `VICTORY_UNREAD_NO_BACK=1`, comparing fps and looking for stale-data glitches
+    (flicker, wrong exposure, black cutscenes) and fall-back warnings.
 
 ### Merged after run T
 
