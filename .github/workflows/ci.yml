@@ -31,3 +31,8 @@ jobs:
       # Includes xtask's repository_passes_policy, the asset-policy check.
       - name: Tests
         run: cargo test --workspace --locked
+      # tools/upscaler is a standalone crate (its own Cargo.lock), outside the workspace.
+      - name: Upscaler clippy and tests
+        run: |
+          cargo clippy --manifest-path tools/upscaler/Cargo.toml --all-targets --locked -- -D warnings
+          cargo test --manifest-path tools/upscaler/Cargo.toml --locked

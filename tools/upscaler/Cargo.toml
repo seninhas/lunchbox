@@ -1,0 +1,30 @@
+# A standalone crate on purpose: it is not part of the VIctory workspace.
+#
+# - Its dependencies stay out of the root Cargo.lock, which is hashed into
+#   VICTORY_TRANSLATOR (crates/victory-gpu/build.rs), so adding them there would
+#   invalidate every user's shader cache.
+# - The empty [workspace] table stops cargo from adopting it into the root
+#   workspace when it is built from this directory.
+[package]
+name = "upscaler"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "GPL-3.0-or-later"
+publish = false
+description = "Automated GPU video upscaling on Windows 11, driving FFmpeg (and optionally Real-ESRGAN)"
+
+[workspace]
+
+[dependencies]
+anyhow = "1.0.104"
+clap = { version = "4.6.9", features = ["derive"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1"
+toml = "1.2.2"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"

@@ -1,0 +1,35 @@
+# Copy to upscaler.toml beside upscaler.exe (or run `upscaler init-config`).
+# Every key is optional; these are the defaults.
+
+# Empty: ffmpeg.exe beside upscaler.exe, then PATH. ffprobe is looked for beside ffmpeg.
+ffmpeg = ""
+ffprobe = ""
+
+# Only for backend = "realesrgan": realesrgan-ncnn-vulkan.exe and the model it should use
+# ("realesr-animevideov3" does 2x/3x/4x; "realesrgan-x4plus" is 4x only).
+realesrgan = ""
+realesrgan_model = "realesr-animevideov3"
+
+# auto | nvidia | vulkan | realesrgan | cpu  (`upscaler probe` shows what works here)
+backend = "auto"
+
+# h264 | hevc | av1  (av1 on NVENC needs an RTX 40-series card or newer)
+codec = "hevc"
+
+# Constant quality, lower is better and bigger.
+quality = 19
+
+container = "mkv"
+
+# Scratch for Real-ESRGAN's frames. Use a big, fast disk. Empty: %TEMP%.
+work_dir = ""
+
+# Either `scale = 2` (multiply) or `height = 2160` (width follows the aspect ratio).
+[target]
+scale = 2
+
+[watch]
+input = 'D:\Videos\to-upscale'
+output = 'D:\Videos\upscaled'
+poll_seconds = 10
+extensions = ["mp4", "mkv", "mov", "avi", "webm", "m4v", "ts", "wmv"]
