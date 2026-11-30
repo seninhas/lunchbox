@@ -6,6 +6,27 @@ evidence from runs on the test PC, and whether it has been checked in game.
 Test PC: RTX 5070 Ti 16 GB, Ryzen 7 9800X3D, 32 GB RAM, Series X profile at 1440p with
 DLSS Quality, launched with `Play-MyRig.cmd`.
 
+## 2026-11-30
+
+### Open
+
+- **Sizing tests for the memory redesign** (`host/sizing.rs`; ignored tests, no title
+  files). Not run on the test PC yet.
+  - **Why:** run W1 put our own D3D12 memory in the PC's RAM at about 5 GB of some 27 GB
+    private, so most of the RAM is the driver's. What it keeps for one command allocator,
+    one pipeline, or a tiled image of title memory decides which redesign option to build.
+  - **What:** three measurements, each printing `sizing:` lines:
+    - `allocators_keep_what_they_recorded`: private memory per allocator after its list
+      ran, after a reset and after a small recording, against a ring of 48 doing the same
+      work (option 1);
+    - `a_flat_tiled_image_of_title_memory`: a 64 GB reserved buffer, the time to map 2,000
+      scattered 64 KiB tiles in one call, and whether one heap tile mapped at two places
+      reads the same at both (option 2);
+    - `pipelines_cost_the_driver`: private memory per compute pipeline, by shader size
+      (option 3).
+  - **Run:** `cargo test -p victory-gpu --release --lib host::sizing -- --ignored
+    --nocapture --test-threads=1`. Sizes come from `VICTORY_SIZING_*`.
+
 ## 2026-11-29
 
 ### Open
