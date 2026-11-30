@@ -2718,10 +2718,38 @@ fn view_home(
         return shadow;
     }
     let element = crate::resource::element(format).map_or(0, |(bytes, _)| bytes);
-    if !off_elements(offset, stride, raw, element) {
+    if !off_elements(offset, stride, raw, element) && !(twin_homes() && raw_twins() && twin_off(offset)) {
         return shadow;
     }
     crate::shadow::exact(start, len).unwrap_or(shadow)
+}
+
+/// Whether a view whose elements lie well in its copy, but whose raw twin
+/// ([`raw_twins`]) would not begin on 16 bytes, gets a copy of its own bytes
+/// too, so that the twin begins at the copy's start (`VICTORY_TWIN_HOME=1`;
+/// off by default: such a twin is left null, as before).
+///
+/// A raw view begins on 16 bytes. A typed view of 4-byte elements at 4 mod
+/// 16, or a structured one of 8-byte elements at 8, is fine as itself, but
+/// its twin can only be moved onto the exact byte on AMD's descriptors
+/// ([`move_raw`]); everywhere else the twin was made null and a shader that
+/// reads the view raw (the translator's byte and 16-bit loads go through the
+/// twin) read zeros. On the test PC (RTX 5070 Ti, run V) that was 665 to 676
+/// twins a frame, every one of them null. VKtory found world mesh shaders
+/// reading vertex index 0 everywhere for this, and gives each such view a
+/// copy of its own bytes (`greenfield/vkback/src/exact.rs`); this does the
+/// same with the copies [`off_elements`] views already get
+/// ([`crate::shadow::exact`], brought up to date and written back like any
+/// other). Costs a copy and its refreshes per such view; views not on 4
+/// bytes still get none (`exact` takes none).
+fn twin_homes() -> bool {
+    crate::asked_for!("VICTORY_TWIN_HOME")
+}
+
+/// Whether a view at byte `offset` of its copy has a raw twin that would not
+/// begin on 16 bytes ([`twin_window`]).
+fn twin_off(offset: u64) -> bool {
+    !offset.is_multiple_of(16)
 }
 
 /// For device-removed reports: what the slots of the title's view heap that
@@ -8262,6 +8290,11 @@ void main() {
         assert!(!off_elements(48, 0, false, 12));
         assert!(!off_elements(12, 0, false, 4));
         assert!(off_elements(12, 0, false, 8));
+        // Fine as views, but their raw twins would not begin on 16 bytes
+        // (`VICTORY_TWIN_HOME`).
+        assert!(!off_elements(4, 0, false, 4) && twin_off(4));
+        assert!(!off_elements(8, 8, false, 0) && twin_off(8));
+        assert!(!twin_off(0) && !twin_off(48));
     }
 
     /// Such a view is made on a copy of its own bytes, and that copy is the one

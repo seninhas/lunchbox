@@ -10,6 +10,14 @@ DLSS Quality, launched with `Play-MyRig.cmd`.
 
 ### Open
 
+- **Raw twins off 16 bytes get a copy of their own bytes** (`descriptor/host.rs`,
+  `VICTORY_TWIN_HOME=1`, off). A view whose raw twin would not begin on 16 bytes had that twin
+  left null on every card but AMD's: 665 to 676 a frame in run V, all null, so shaders that read
+  such a view raw (byte and 16-bit loads) read zeros. With the switch the view gets a copy of its
+  own bytes, as views off their elements already do, and its twin begins at the copy's start.
+  Idea from VKtory's `exact.rs`. Unverified on the test PC: watch the "raw twins ... null"
+  count fall to near 0, the "own bytes" copies line, fps, and geometry.
+
 - **From foxhound** (`victory-shader`, `host.rs`). None checked on the test PC.
   - **Water on 32-lane cards** (`VICTORY_WATER_ALL_WRITE`, `VICTORY_WATER_LOCAL_PLAIN`, both on;
     `=0` as before): every lane of the water's tiled light programs stores the tile's column, and
