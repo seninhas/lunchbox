@@ -3875,6 +3875,11 @@ fn wc_no_back_cutoff() -> Option<u64> {
 /// were left on the card ([`wc_no_back`]), since the last frame-rate line.
 pub(crate) static WC_LEFT: AtomicU64 = AtomicU64::new(0);
 
+/// Bytes shaders were declared to write in buffers the back watch saw no
+/// CPU touch, left on the card (`VICTORY_UNREAD_NO_BACK`), since the last
+/// frame-rate line.
+pub(crate) static UNREAD_LEFT: AtomicU64 = AtomicU64::new(0);
+
 /// Whether a title buffer in write-combined memory gets one copy, in card
 /// memory the CPU maps (`D3D12_HEAP_TYPE_GPU_UPLOAD`: a resizable BAR, this
 /// PC's 4070 SUPER has a 16 GiB one) instead of two sides
@@ -4170,6 +4175,15 @@ fn under_wide() -> bool {
 /// shortcut: a piece with very many runs has them joined over small gaps,
 /// where the old race is left.
 fn put_changed(at: usize, title: &[u8], merged: &[u8]) -> usize {
+    let put = put_changed_here(at, title, merged);
+    if crate::backwatch::on() {
+        crate::backwatch::ours(at, title.len());
+    }
+    put
+}
+
+/// [`put_changed`], without telling the back watch.
+fn put_changed_here(at: usize, title: &[u8], merged: &[u8]) -> usize {
     // A size answered at the builder's call stays: the builder's own store
     // lands frames later (`crate::dxr`).
     let kept = crate::dxr::keep_answers(at, title, merged);
@@ -5393,11 +5407,32 @@ impl Shadow {
         {
             self.written.store(true, Ordering::Relaxed);
             WC_LEFT.fetch_add(len.min(self.left(address)), Ordering::Relaxed);
+            if crate::backwatch::on() {
+                crate::backwatch::declared(self.id, self.start, self.len, len.min(self.left(address)), true);
+            }
             return;
         }
         self.written.store(true, Ordering::Relaxed);
         let len = len.min(self.left(address));
+        if self.unread_no_back(len) {
+            return;
+        }
         list.defer_gpu_write(self, address as usize, len as usize);
+    }
+
+    /// Whether the back watch has this buffer's shader writes stay on the
+    /// card, since the title's CPU was not seen touching it
+    /// (`VICTORY_UNREAD_NO_BACK`, [`crate::backwatch`]); counts `len` either
+    /// way while the watch is on.
+    fn unread_no_back(&self, len: u64) -> bool {
+        if !crate::backwatch::on() || len == 0 {
+            return false;
+        }
+        let skip = crate::backwatch::declared(self.id, self.start, self.len, len, false);
+        if skip {
+            UNREAD_LEFT.fetch_add(len, Ordering::Relaxed);
+        }
+        skip
     }
 
     /// Shaders of `list` may write `[address, address + len)` through an
@@ -5415,10 +5450,17 @@ impl Shadow {
         {
             self.written.store(true, Ordering::Relaxed);
             WC_LEFT.fetch_add(len.min(self.left(address)), Ordering::Relaxed);
+            if crate::backwatch::on() {
+                crate::backwatch::declared(self.id, self.start, self.len, len.min(self.left(address)), true);
+            }
             return;
         }
         let len = len.min(self.left(address));
         if len == 0 {
+            return;
+        }
+        if self.unread_no_back(len) {
+            self.written.store(true, Ordering::Relaxed);
             return;
         }
         if gpu_ro_skip()
