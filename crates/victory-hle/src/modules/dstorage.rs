@@ -2497,15 +2497,36 @@ fn into_destination(
     mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
     if request.options & PAGE_DESTINATION == 0 {
-        // Raw reads land through the kernel, which does not fault into the
-        // GPU side's guard on title buffers; open them first, and until the
-        // bytes are there.
-        let writing = victory_gpu::kernel_writing(request.destination as usize, len);
-        // SAFETY: the title's destination holds `destination_size` bytes, at
-        // least `len`, and nothing else writes it until completion.
-        let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
-        let filled = fill(out).map(drop);
-        drop(writing);
+        let at = request.destination as usize;
+        let filled = if super::xmem::soft_in(at, len) {
+            // Views in the runtime's books alone (`VICTORY_SOFT_VIEWS`) get
+            // their bytes through the section's view and stay in the books;
+            // the rest by a copy, which faults into the GPU side's guard as
+            // the title's writes do.
+            let mut buffer = vec![0u8; len];
+            let filled = fill(&mut buffer).map(drop);
+            let mut done = 0;
+            while done < len {
+                let (soft, n) = super::xmem::soft_write(at + done, buffer[done..].as_ptr(), len - done);
+                if !soft {
+                    // SAFETY: as below; `n` bytes of the destination, none in such a view.
+                    unsafe { std::ptr::copy_nonoverlapping(buffer[done..].as_ptr(), (at + done) as *mut u8, n) };
+                }
+                done += n.max(1);
+            }
+            filled
+        } else {
+            // Raw reads land through the kernel, which does not fault into
+            // the GPU side's guard on title buffers; open them first, and
+            // until the bytes are there.
+            let writing = victory_gpu::kernel_writing(at, len);
+            // SAFETY: the title's destination holds `destination_size` bytes,
+            // at least `len`, and nothing else writes it until completion.
+            let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
+            let filled = fill(out).map(drop);
+            drop(writing);
+            filled
+        };
         // Again now that the bytes are there: a texture looked at in between
         // was uploaded without them (`xmem::pages_written`).
         if super::xmem::stream_notice() {

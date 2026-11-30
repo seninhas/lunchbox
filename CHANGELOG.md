@@ -10,6 +10,22 @@ DLSS Quality, launched with `Play-MyRig.cmd`.
 
 ### Open
 
+- **DirectStorage reads into soft views stay in the books** (`dstorage.rs`, `xmem.rs`;
+  upstream PR #3553, paales). Unverified on the test PC; changes nothing with the
+  default `VICTORY_SOFT_VIEWS=copies`.
+  - **Problem:** with `VICTORY_SOFT_VIEWS=1` or `pool`, a DirectStorage read into ordinary
+    memory went through `kernel_writing`, which turns every soft view in the range into a
+    real Windows view (a map call each, behind a kernel lock). Upstream's 3.5-minute intro
+    run on an RTX 5070 Ti / 32 GB: 35,182 of 35,183 views made real came from this path.
+  - **Fix:** if the destination overlaps a view kept in the books, the read fills a buffer
+    and writes those bytes into the pages through the section's view; the views stay in
+    the books. Other bytes are copied normally. Upstream after: 73 views made real.
+  - **Run V (copies):** 13 views made real in all, 0 asked for by the GPU side, so
+    `copies` never hits this path.
+  - **What to check:** a run with `VICTORY_SOFT_VIEWS=1`: the soft-view line's "made views
+    of the host's" stays small, no freezes at scene cuts, streaming textures arrive, and
+    frame times against `copies`.
+
 - **Our D3D12 memory alive, by where it was made** (`alive.rs`; diagnostics). Unverified on
   the test PC.
   - **Why:** in run V, 13.0 GB of write-combined memory at host addresses and 9.0 GB of
