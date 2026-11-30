@@ -141,6 +141,8 @@ mod pairmiss;
 #[cfg(windows)]
 mod alive;
 #[cfg(windows)]
+mod backwatch;
+#[cfg(windows)]
 mod shadow;
 #[cfg(windows)]
 mod tiles;

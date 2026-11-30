@@ -3051,7 +3051,29 @@ void main() {
             }
             flight.keep(&patch);
             flight.close();
+            // The card holds `flight` until the pass is sent: the counts
+            // below are of a pass sent while a flight is under way, and on a
+            // fast card the copies alone could be done first (CI,
+            // 2026-11-29: 14 fills of 16). The gate opens from another
+            // thread a moment later, so a submission that does wait for the
+            // flight (`VICTORY_SCRATCH_SHARED=0`) is held up, not stuck.
+            // SAFETY: a live device and queue.
+            let gate: ID3D12Fence = unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+            // SAFETY: as above.
+            unsafe { host.queue().Wait(&gate, 1) }.unwrap();
             host.execute_own(&flight);
+            let opener = {
+                struct Gate(ID3D12Fence);
+                // SAFETY: a fence is free-threaded.
+                unsafe impl Send for Gate {}
+                let gate = Gate(gate.clone());
+                std::thread::spawn(move || {
+                    let gate = gate;
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                    // SAFETY: a live fence.
+                    unsafe { gate.0.Signal(1) }.unwrap();
+                })
+            };
 
             // While `flight` is executing on the GPU, update the separate CPU
             // buffer and submit a compute pass binding two UAV-overlapping
@@ -3081,6 +3103,7 @@ void main() {
             let t0 = std::time::Instant::now();
             let num = host.execute_own(&pass);
             submit_us.push(t0.elapsed().as_micros() as u64);
+            opener.join().unwrap();
 
             settle_now(WHY_SYNC);
             assert!(FINISHED.load(Ordering::Acquire) >= num);
