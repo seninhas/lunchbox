@@ -93,6 +93,98 @@ pub(crate) struct Pending {
     compile_at: AtomicU64,
     /// A thread of its own makes it for a dispatch ([`hurry`]).
     hurried: AtomicBool,
+    /// Its part in [`ALIVE`]: 0 not counted, 1 made and not drawn with yet,
+    /// 2 made and drawn with (or asked for before it was made).
+    alive: AtomicU8,
+}
+
+/// Host pipelines alive now: made, and made with no draw or dispatch having
+/// asked for them in this run (started early from earlier runs' list, or for
+/// the title's creation of a pipeline it has not drawn with). On the test PC
+/// a host pipeline held 430 to 565 KB of private memory in the driver, and
+/// releasing one gave back under a quarter of it (sizing runs 1 and 2, 30
+/// Nov 2026); run V had 3,433 loaded and 6,307 started early.
+static ALIVE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+impl Pending {
+    /// It was just made with a host pipeline: counted in [`ALIVE`], as not
+    /// drawn with unless a draw asked for it already.
+    fn count_made(&self) {
+        if !self.made.get().is_some_and(Option::is_some) {
+            return;
+        }
+        ALIVE[0].fetch_add(1, Ordering::SeqCst);
+        if self.used.load(Ordering::SeqCst) {
+            self.alive.store(2, Ordering::SeqCst);
+            return;
+        }
+        if self.alive.compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+            ALIVE[1].fetch_add(1, Ordering::SeqCst);
+            // A draw that asked meanwhile saw no count to take back.
+            if self.used.load(Ordering::SeqCst) {
+                self.count_drawn();
+            }
+        }
+    }
+
+    /// A draw or dispatch asked for it: no longer counted as not drawn with.
+    fn count_drawn(&self) {
+        if self.alive.compare_exchange(1, 2, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+            ALIVE[1].fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        if self.made.get().is_some_and(Option::is_some) {
+            ALIVE[0].fetch_sub(1, Ordering::SeqCst);
+            if *self.alive.get_mut() == 1 {
+                ALIVE[1].fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+    }
+}
+
+/// [`ALIVE`]: host pipelines alive, and of them not drawn with in this run.
+pub(crate) fn alive() -> [u64; 2] {
+    [0, 1].map(|i| ALIVE[i].load(Ordering::Relaxed))
+}
+
+/// The most pipelines started early from earlier runs' list
+/// (`VICTORY_EARLY_MOST=<n>`; unset: no cap, as before). Each host
+/// pipeline holds some 0.5 MB of the driver's private memory for the run
+/// ([`ALIVE`]), and the list holds every pipeline any earlier run drew with
+/// (up to 100,000), whether this run draws with it or not. Past the cap a
+/// pipeline is made on its first draw instead: from the pipeline library
+/// in about 11 ms, within the frame's wait. Passes over the screen and the
+/// opening scene's producers are started whatever the cap.
+fn early_most() -> Option<u64> {
+    static N: OnceLock<Option<u64>> = OnceLock::new();
+    *N.get_or_init(|| {
+        let n = std::env::var("VICTORY_EARLY_MOST").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        if let Some(n) = n {
+            tracing::info!(n, "pipelines started early from earlier runs' list: at most this many (VICTORY_EARLY_MOST)");
+        }
+        n
+    })
+}
+
+/// Early starts [`early_most`] held back, since the start.
+static EARLY_HELD_BACK: AtomicU64 = AtomicU64::new(0);
+
+/// The line of host pipelines alive, for the frame-rate line.
+pub(crate) fn alive_line() {
+    let [alive, undrawn] = alive();
+    if alive == 0 {
+        return;
+    }
+    tracing::info!(
+        "host pipelines alive: {alive}, {undrawn} of them not drawn with in this run; early starts held back \
+         (VICTORY_EARLY_MOST): {}; started early in all: {}",
+        EARLY_HELD_BACK.load(Ordering::Relaxed),
+        super::library::EARLY.load(Ordering::Relaxed)
+    );
 }
 
 /// Whether a draw keeps waiting for a pipeline the driver is compiling
@@ -440,6 +532,7 @@ impl Pending {
             compiling: AtomicBool::new(false),
             compile_at: AtomicU64::new(0),
             hurried: AtomicBool::new(false),
+            alive: AtomicU8::new(0),
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
@@ -486,7 +579,9 @@ impl Pending {
                         (None, false)
                     }
                 };
-                if !settle(&self.made, built, deferred) && self.made.get().is_none() {
+                if settle(&self.made, built, deferred) {
+                    self.count_made();
+                } else if self.made.get().is_none() {
                     self.defer();
                 }
             }
@@ -668,8 +763,9 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     // A still-pending pipeline was requested by the title too. Prewarm it
     // on the next launch, even if this run never got to use it.
-    if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
+    if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::SeqCst) {
         super::library::note_used(&p.key);
+        p.count_drawn();
     }
     if p.made.get().is_none() {
         let frame = crate::frame::current();
@@ -718,8 +814,9 @@ pub(crate) fn made_or_start(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if p.left_out.is_some() {
         return None;
     }
-    if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
+    if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::SeqCst) {
         super::library::note_used(&p.key);
+        p.count_drawn();
     }
     match p.made.get() {
         Some(made) => made.as_ref(),
@@ -988,6 +1085,14 @@ fn early_start(p: &Arc<Pending>) {
     }
     let screen = p.screen && screens_first() && screen_early();
     if !p.shaders.is_empty() && (p.scene_input || screen || super::library::wanted_early(&p.key)) {
+        // Past the cap, only what is started whatever it says.
+        if !p.scene_input
+            && !screen
+            && early_most().is_some_and(|most| super::library::EARLY.load(Ordering::Relaxed) >= most)
+        {
+            EARLY_HELD_BACK.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
         start(p, if p.scene_input { REQUESTED } else { EARLY });
     }
@@ -1965,6 +2070,20 @@ fn drained() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A pipeline settled with no host pipeline (no shaders here) is not
+    /// counted alive, before or after a draw asks for it, nor when it goes.
+    #[test]
+    fn a_pipeline_without_a_host_pipeline_is_not_counted_alive() {
+        let p = Arc::new(Pending::new(Vec::new(), None));
+        p.make_with(|| None);
+        assert!(matches!(p.made.get(), Some(None)));
+        assert_eq!(p.alive.load(Ordering::SeqCst), 0);
+        p.used.store(true, Ordering::SeqCst);
+        p.count_drawn();
+        assert_eq!(p.alive.load(Ordering::SeqCst), 0);
+        drop(p);
+    }
 
     /// The slow limit is lifted once a warm library serves the run, unless
     /// forced on (`VICTORY_PIPELINE_SLOW=1`).

@@ -1249,6 +1249,13 @@ mod library;
 pub(crate) mod loose_trace;
 #[cfg(windows)]
 mod make;
+
+/// The line of host pipelines alive and not drawn with ([`make::alive_line`]).
+#[cfg(windows)]
+pub(crate) fn alive_line() {
+    make::alive_line();
+}
+
 /// A shader of the pipeline this thread builds is translated afresh: what
 /// waits for that pipeline waits as for a compile (`make::compile_begins`).
 #[cfg(windows)]

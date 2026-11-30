@@ -6,6 +6,34 @@ evidence from runs on the test PC, and whether it has been checked in game.
 Test PC: RTX 5070 Ti 16 GB, Ryzen 7 9800X3D, 32 GB RAM, Series X profile at 1440p with
 DLSS Quality, launched with `Play-MyRig.cmd`.
 
+## 2026-11-30
+
+### Open
+
+- **A cap on pipelines started early, and a count of pipelines alive**
+  (`pipeline/make.rs`; `VICTORY_EARLY_MOST=<n>`, unset by default). Unverified in game.
+  - **Why:** on the test PC a host pipeline holds 430 to 565 KB of the driver's private
+    memory, and releasing one gives back under a quarter of it (sizing runs 1 and 2,
+    game closed). Run V had 3,433 pipelines loaded and 6,307 started early. That is
+    about 4 to 5 GB, the best match so far for the ~9 GB of private memory no counter
+    named. The early list holds every pipeline any earlier run drew with (up to
+    100,000), and every one of them is started whether this run draws with it or not.
+  - **What:**
+    - A line beside the frame rate: host pipelines alive, how many of them no draw has
+      asked for in this run, and early starts held back.
+    - With `VICTORY_EARLY_MOST=<n>`, at most n pipelines are started early. Past that,
+      a pipeline is made on its first draw, from the pipeline library in about 11 ms.
+      Passes over the screen and the opening scene's producers start whatever the cap.
+  - **Not in this change:** releasing pipelines that were drawn with and then went
+    unused. A made pipeline sits in a `OnceLock` that draws borrow from, and the
+    library's end-of-run compaction keeps a reference to every pipeline it loaded or
+    stored (`LIVE`, with `VICTORY_LIBRARY_KEEP_MB` above 0). The new line says whether
+    that is worth the larger change.
+  - **What to check:** the "host pipelines alive" line without the cap, to see how many
+    are never drawn with. Then a run with `VICTORY_EARLY_MOST` set near the drawn
+    count, comparing private memory, draws dropped for pipelines not made yet, and
+    hitches.
+
 ## 2026-11-29
 
 ### Open
