@@ -214,17 +214,33 @@ fn writeback() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_WB").is_some_and(|v| v == "1"))
 }
 
+/// The size a submission's memory is made at, for `size` bytes with `kept`
+/// bytes kept as spares ([`kept`]). By doubles, so that the next of about
+/// this size finds it: what submissions send differs from frame to frame.
+/// One past what is kept is never kept ([`give_back`] lets it go at once), so
+/// it is made at its own size, in 64 KiB steps.
+///
+/// At world load one submission can send 1 GB to just past 2 GiB; the double
+/// of that is 4 GiB. Upstream (pull request 3729, RTX 5090) one upload buffer
+/// of 4096 MiB or more was refused (0x8007000E) in 13 of 27 runs, every
+/// spare was let go for a second try, and the submission sent from the CPU
+/// sides. Where it is made, it is up to twice the commit for a moment.
+fn made_size(size: u64, kept: u64) -> u64 {
+    let size = size.max(8 << 20);
+    if size.next_power_of_two() > kept { size.next_multiple_of(64 << 10) } else { size.next_power_of_two() }
+}
+
 fn memory(host: &Host, size: u64) -> Option<Memory> {
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         let fit = spare.iter().enumerate().filter(|(_, m)| m.size >= size).min_by_key(|(_, m)| m.size).map(|(i, _)| i);
         if let Some(i) = fit {
-            return Some(spare.swap_remove(i));
+            // (`remove`, not `swap_remove`: [`trim`] and [`give_back`] let
+            // go from the front and count on the largest being there.)
+            return Some(spare.remove(i));
         }
     }
-    // By doubles, so that the next of about this size finds it: what
-    // submissions send differs from frame to frame.
-    let size = size.max(8 << 20).next_power_of_two();
+    let size = made_size(size, kept());
     let mapped = if on_card() { host.mapped_card_buffer(size, false) } else { None };
     let (buffer, data) = match mapped {
         Some(made) => made,
@@ -651,7 +667,24 @@ impl Own {
 
 #[cfg(test)]
 mod tests {
-    use super::{COPY_TASK_BYTES, copy_upload, pack_copy_tasks, stream_fence};
+    use super::{COPY_TASK_BYTES, copy_upload, made_size, pack_copy_tasks, stream_fence};
+
+    #[test]
+    fn a_send_past_what_is_kept_is_made_at_its_own_size() {
+        const MB: u64 = 1 << 20;
+        let kept = 768 * MB;
+        // Doubles while they may be kept, from 8 MiB.
+        assert_eq!(made_size(1, kept), 8 * MB);
+        assert_eq!(made_size(100 * MB, kept), 128 * MB);
+        assert_eq!(made_size(512 * MB, kept), 512 * MB);
+        // Past that, its own size in 64 KiB steps: not 1 GiB, and not the
+        // 4 GiB that one upload buffer may not be.
+        assert_eq!(made_size(600 * MB + 1, kept), 600 * MB + (64 << 10));
+        assert_eq!(made_size(2150 * MB, kept), 2150 * MB);
+        assert!(made_size((2 << 30) + 1, kept) < 4 << 30);
+        // A small host keeps less.
+        assert_eq!(made_size(200 * MB, 128 * MB), 200 * MB);
+    }
 
     /// Non-temporal copies are byte-exact at every alignment of either side
     /// and every tail length, and touch nothing outside the destination.
