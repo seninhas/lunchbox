@@ -206,7 +206,10 @@ fn allocators(host: &Host) -> windows::core::Result<()> {
     let start = memory(host);
     let mut held: Vec<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)> = Vec::with_capacity(lists as usize);
     let began = std::time::Instant::now();
-    for i in 0..lists {
+    // One list after another, each kept with its allocator; every 100 the
+    // memory so far, and at the first failure where it stopped (run W's
+    // first try ran out of memory here, at a count it did not say).
+    let one = |held: &mut Vec<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)>, queue: &ID3D12CommandQueue| -> windows::core::Result<()> {
         // SAFETY: plain object creation; a new list is open and is closed
         // before `record` resets it.
         let (allocator, list) = unsafe {
@@ -218,14 +221,36 @@ fn allocators(host: &Host) -> windows::core::Result<()> {
         };
         record(&list, &allocator, &root, &pipeline, commands)?;
         // SAFETY: a closed list on its own type's queue.
-        unsafe { line.queue.ExecuteCommandLists(&[Some(list.cast()?)]) };
+        unsafe { queue.ExecuteCommandLists(&[Some(list.cast()?)]) };
         held.push((allocator, list));
+        Ok(())
+    };
+    let so_far = |what: String| {
+        let now = memory(host);
+        eprintln!(
+            "sizing: allocators: {what}: private {:+.1} MB, the card's shared memory {:+.1} MB so far",
+            (now.0 as f64 - start.0 as f64) / MB,
+            (now.1 as f64 - start.1 as f64) / MB
+        );
+    };
+    for i in 0..lists {
+        if let Err(e) = one(&mut held, &line.queue) {
+            so_far(format!("list {} of {lists} failed ({e})", i + 1));
+            break;
+        }
         if i % 64 == 63 {
             line.idle()?;
         }
+        if i % 100 == 99 {
+            so_far(format!("{} lists", i + 1));
+        }
     }
     line.idle()?;
-    eprintln!("sizing: allocators: recorded and ran in {:.1} s", began.elapsed().as_secs_f64());
+    let lists = held.len() as u64;
+    if lists == 0 {
+        return Ok(());
+    }
+    eprintln!("sizing: allocators: {lists} recorded and ran in {:.1} s", began.elapsed().as_secs_f64());
     let after = said("each allocator alive with its list, the list run", host, start, lists);
     for (allocator, _) in &held {
         // SAFETY: every list closed and run (the queue is idle).
@@ -438,7 +463,47 @@ fn tiled_image(host: &Host) -> windows::core::Result<()> {
         median(&mut waits),
         median(&mut unmaps)
     );
-    let after = said(&format!("{tiles} tiles mapped (their {} MB of card memory included)", (u64::from(heap_tiles) * TILE) >> 20), host, after, 0);
+    let after = said(&format!("{tiles} scattered tiles mapped (their {} MB of card memory included)", (u64::from(heap_tiles) * TILE) >> 20), host, after, 0);
+    // Run W's first try: +170 MB private for 2,000 scattered tiles, some
+    // 85 KB a tile, which at a title's gigabytes would be gigabytes. Whether
+    // that is the scatter (a page table of the card's for each lonely tile)
+    // or the mapping itself: unmap them, then map as many in one run.
+    let last = rounds as u32 - 1;
+    let scattered: Vec<(u32, u32)> = (0..tiles).map(|i| ((last * 7919 + i * stride) % all, i)).collect();
+    map_tiles(&line.queue, &image, &scattered, None);
+    line.idle()?;
+    let after = said("the scattered tiles unmapped again", host, after, 0);
+    let run_at = all / 2;
+    let began = std::time::Instant::now();
+    // SAFETY: a live reserved buffer and heap; one region of `tiles` tiles
+    // from `run_at` on, one range of as many from the heap's first tile, in
+    // arrays that live through the call.
+    unsafe {
+        let at = D3D12_TILED_RESOURCE_COORDINATE { X: run_at, ..Default::default() };
+        let size = D3D12_TILE_REGION_SIZE { NumTiles: tiles, UseBox: false.into(), ..Default::default() };
+        let flags = [D3D12_TILE_RANGE_FLAG_NONE];
+        let starts = [0u32];
+        let counts = [tiles];
+        line.queue.UpdateTileMappings(
+            &image,
+            1,
+            Some(&raw const at),
+            Some(&raw const size),
+            &heap,
+            1,
+            Some(flags.as_ptr()),
+            Some(starts.as_ptr()),
+            Some(counts.as_ptr()),
+            D3D12_TILE_MAPPING_FLAG_NONE,
+        );
+    }
+    let call = began.elapsed().as_secs_f64() * 1e3;
+    line.idle()?;
+    eprintln!(
+        "sizing: {tiles} tiles mapped as one run: the call {call:.2} ms, to the queue having done it {:.2} ms",
+        began.elapsed().as_secs_f64() * 1e3
+    );
+    let after = said(&format!("{tiles} tiles mapped as one run"), host, after, 0);
     let _ = after;
     aliased(host, &mut line, &image, &heap, all, heap_tiles - 1)?;
     if knob("VICTORY_SIZING_TILES_L0", 0) == 1 {
@@ -484,10 +549,19 @@ fn aliased(
         let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
         let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
         list.CopyBufferRegion(image, u64::from(first) * TILE, &upload, 0, TILE);
+        // The first copy promoted the buffer to COPY_DEST, and it is read
+        // next, so it goes to COPY_SOURCE explicitly. Run W's first try had
+        // a UAV barrier here, which leaves it a copy's destination, and read
+        // nothing back: an invalid use, not an answer.
         list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
             Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::transmute_copy(image) }),
+                Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                    pResource: std::mem::transmute_copy(image),
+                    Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    StateBefore: D3D12_RESOURCE_STATE_COPY_DEST,
+                    StateAfter: D3D12_RESOURCE_STATE_COPY_SOURCE,
+                }),
             },
             ..Default::default()
         }]);
@@ -548,7 +622,7 @@ fn system_memory_tiles(host: &Host, line: &mut Line, image: &ID3D12Resource) -> 
 }
 
 /// Option 3. The private memory the driver keeps for compute pipelines, by
-/// the size of their shader: `VICTORY_SIZING_PIPELINES` (2000) pipelines,
+/// the size of their shader: `VICTORY_SIZING_PIPELINES` (500; run W's 2,000 took ten minutes) pipelines,
 /// each its own shader of `VICTORY_SIZING_SHADER_OPS` (256) steps, compiled
 /// first (the compiler's memory is not counted), then made, then half of
 /// them released.
@@ -597,7 +671,7 @@ void main(uint3 id : SV_DispatchThreadID) {{
 }
 
 fn pipelines(host: &Host) -> windows::core::Result<()> {
-    let count = knob("VICTORY_SIZING_PIPELINES", 2000).max(2);
+    let count = knob("VICTORY_SIZING_PIPELINES", 500).max(2);
     let ops = knob("VICTORY_SIZING_SHADER_OPS", 256).max(1);
     let device = &host.device;
     let began = std::time::Instant::now();
