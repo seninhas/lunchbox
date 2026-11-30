@@ -988,6 +988,26 @@ pub(crate) fn page_written(at: usize, len: usize) {
 static REMAPPED: Mutex<RemapQueue> = Mutex::new(RemapQueue::new());
 const REMAP_LIMIT: usize = 1 << 15;
 
+/// How long the history may grow before [`RemapQueue::record`] compacts it
+/// back to `limit` (`VICTORY_REMAP_SLACK=0`: compact at `limit`, as before).
+///
+/// The history is full from the first minutes on. Without slack, every
+/// record that did not join the last one then took all the unpublished
+/// ranges out, sorted and joined them and put them back, under the one lock
+/// that the title's threads, the landing threads and the texture pass all
+/// take: outdoors the unpublished ranges are disjoint 64 KiB landing pieces,
+/// so a compaction freed no room and the next record compacted again. With
+/// half a history of slack that work is done once in `limit / 2` records.
+/// Nothing more is dropped than before: a compaction still keeps `limit`.
+///
+/// Measured upstream (pull requests 3650 and 3877, 4070 Ti SUPER and 3080,
+/// open world): `remapped_ranges` on the landing thread 7.3 to 0.05 ms a
+/// frame, "telling placed textures" 40.7 to 0.2 ms a frame over all threads,
+/// +4.2 % frames per second in an in-game A/B. Not measured on the test PC.
+fn remap_cap(limit: usize, slack: bool) -> usize {
+    if slack && limit >= 1024 { limit + limit / 2 } else { limit }
+}
+
 struct RemapQueue {
     ranges: VecDeque<(u64, (u64, u64))>,
     latest: u64,
@@ -1025,7 +1045,7 @@ impl RemapQueue {
             *last_end = (*last_end).max(end);
             return false;
         }
-        if self.ranges.len() == limit {
+        if self.ranges.len() >= remap_cap(limit, crate::toggled!("VICTORY_REMAP_SLACK")) {
             let first_unpub = self.ranges.partition_point(|(seq, _)| *seq <= self.published);
             let unpub_len = self.ranges.len() - first_unpub;
             if unpub_len > 0 {
@@ -3579,6 +3599,21 @@ impl HostHeap {
     }
 
     fn refresh_remapped(&self, history: &Mutex<RemapQueue>, frame: u64) -> usize {
+        self.refresh_remapped_as(history, frame, crate::asked_for!("VICTORY_REMAP_TABLED_GRACE"))
+    }
+
+    /// [`HostHeap::refresh_remapped`]; `remap_tabled_grace` as
+    /// `VICTORY_REMAP_TABLED_GRACE=1` (off by default) says.
+    ///
+    /// Off, a slot a table read in the last 240 frames is left out of the
+    /// remapped slots and left to its draw, and the heap's cursor moves past
+    /// the range all the same. If the memory under that slot changes and no
+    /// table draw comes back, but a shader reads the slot by index, the slot
+    /// keeps the old texels: nothing looks at that range again. On, such a
+    /// slot is queued too, due after [`TABLED_GRACE`] frames; a table read
+    /// in that time takes it out as before. (Upstream pull request 3551,
+    /// checked there with a synthetic D3D12 fixture; not on the test PC.)
+    fn refresh_remapped_as(&self, history: &Mutex<RemapQueue>, frame: u64, remap_tabled_grace: bool) -> usize {
         use std::sync::atomic::Ordering::Relaxed;
         let mut cursor = self.remap_cursor.lock().unwrap_or_else(|e| e.into_inner());
         let (latest, mut ranges) = {
@@ -3603,7 +3638,10 @@ impl HostHeap {
         };
         slots.sort_unstable();
         slots.dedup();
-        slots.retain(|&slot| !self.tabled_lately(slot, frame));
+        let grace = remap_tabled_grace;
+        if !grace {
+            slots.retain(|&slot| !self.tabled_lately(slot, frame));
+        }
         *cursor = latest;
         if slots.is_empty() {
             return 0;
@@ -3611,11 +3649,15 @@ impl HostHeap {
         let mut gone = self.gone_slots.lock().unwrap_or_else(|e| e.into_inner());
         let mut textures = self.queue(super::queue_site::MADE_DUE);
         for &slot in &slots {
+            // With the grace, a slot a table read lately waits
+            // [`TABLED_GRACE`] frames for its draw, which takes it out of the
+            // queue ([`HostHeap::tabled_in`]); an indexed read gets it then.
+            let due = frame + if grace && self.tabled_lately(slot, frame) { TABLED_GRACE } else { 1 };
             if !gone.is_empty() && gone.remove(&slot) {
-                textures.changed_soon(slot, frame, frame + 1);
+                textures.changed_soon(slot, frame, due);
                 GONE_NEUTRAL[1].fetch_add(1, Relaxed);
             } else {
-                textures.changed(slot, frame, frame + 1);
+                textures.changed(slot, frame, due);
             }
         }
         drop(gone);
