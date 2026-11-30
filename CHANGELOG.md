@@ -10,6 +10,15 @@ DLSS Quality, launched with `Play-MyRig.cmd`.
 
 ### Open
 
+- **Files mapped at host addresses, by what they map** (`copystat.rs`; diagnostics). Unverified
+  on the test PC.
+  - **Why:** in run V, 7.5 GB of mappings at host addresses (5.8 GB of it in RAM) had no name.
+    Run 30's notes put 2.0 GB of it on the driver's shader cache file.
+  - **What:** each memory map now adds a line that groups those mappings by folder and file
+    extension (for example `DXCache\*.nvph`), and mappings with no file by their size. Each group
+    shows its count, committed MB and MB in memory. Only the folder name goes in the log, never
+    the full path. `VICTORY_MEMORY_MAP=0` turns it off with the rest of the map.
+
 - **Our D3D12 memory alive, by where it was made** (`alive.rs`; diagnostics). Unverified on
   the test PC.
   - **Why:** in run V, 13.0 GB of write-combined memory at host addresses and 9.0 GB of

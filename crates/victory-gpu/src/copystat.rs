@@ -664,9 +664,9 @@ fn in_memory(
             // Bit 0 of the answer: the page is in the process's memory.
             if a[1] & 1 != 0 {
                 present[kind] += bytes;
-                // Only the kinds the sizes below group, so their map stays
+                // Only the kinds the lines below group, so their map stays
                 // small.
-                if kind == 5 || kind == 6 {
+                if kind == 5 || kind == 6 || kind == 8 {
                     *present_by_base.entry(base).or_default() += bytes;
                 }
             }
@@ -824,7 +824,103 @@ fn log_memory_map() {
         biggest.len(),
         biggest.join("; ")
     );
+    log_mapped_files(&regions, &whole, &present_by_base);
     log_console_private(&regions, &whole);
+}
+
+/// Splits the files and other mappings at host addresses of
+/// [`log_memory_map`] by what they map: a file by its folder and extension
+/// (the driver's shader cache is a folder of `.nvph` files, the pipeline
+/// library one file), a section with no file (pagefile-backed, as shared
+/// memory with the driver is) by its whole size. Run V had 7.5 GB of this
+/// kind, 5.8 GB of it in memory, and no name for any of it.
+fn log_mapped_files(
+    regions: &[(usize, usize, usize, bool, u32, u32)],
+    whole: &HashMap<usize, usize>,
+    present_by_base: &HashMap<usize, u64>,
+) {
+    use windows_sys::Win32::System::Memory::MEM_MAPPED;
+    use windows_sys::Win32::System::ProcessStatus::K32GetMappedFileNameW;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    const HOST: usize = 1 << 40;
+    let mut committed: HashMap<usize, u64> = HashMap::new();
+    for r in regions.iter().filter(|r| r.3 && r.0 >= HOST && r.4 == MEM_MAPPED) {
+        *committed.entry(r.0).or_default() += r.2 as u64;
+    }
+    let mut mappings: Vec<Mapping> = Vec::with_capacity(committed.len());
+    for (&base, &bytes) in &committed {
+        let mut name = [0u16; 1024];
+        // SAFETY: our own process; `name` holds that many characters.
+        let n = unsafe {
+            K32GetMappedFileNameW(GetCurrentProcess(), base as *const _, name.as_mut_ptr(), name.len() as u32)
+        } as usize;
+        mappings.push(Mapping {
+            path: (n > 0).then(|| String::from_utf16_lossy(&name[..n.min(name.len())])),
+            whole: whole.get(&base).copied().unwrap_or(0),
+            committed: bytes,
+            present: present_by_base.get(&base).copied().unwrap_or(0),
+        });
+    }
+    let (total, biggest) = format_mapped_files(&mappings, 15);
+    tracing::info!(
+        "memory map, files and other mappings at host addresses by what they map, the {} \
+         biggest groups of {total} (committed, in memory): {}",
+        biggest.len(),
+        biggest.join("; ")
+    );
+}
+
+/// One mapping at host addresses: the file it maps, if any, its whole size,
+/// and its committed and in-memory bytes.
+struct Mapping {
+    path: Option<String>,
+    whole: usize,
+    committed: u64,
+    present: u64,
+}
+
+/// The group a mapping falls in for the files line: a file by its folder's
+/// name and its extension (`DXCache\*.nvph`), so that many small cache files
+/// read as one group and no user name of a path goes in the log; a mapping
+/// with no file by its whole size.
+fn mapped_file_group(m: &Mapping) -> String {
+    match &m.path {
+        Some(path) => {
+            let mut parts = path.rsplit(['\\', '/']);
+            let file = parts.next().unwrap_or("");
+            let folder = parts.next().unwrap_or("");
+            let ext = match file.rsplit_once('.') {
+                Some((_, ext)) => format!("*.{}", ext.to_ascii_lowercase()),
+                None => file.to_string(),
+            };
+            format!("{folder}\\{ext}")
+        }
+        None => format!("sections of {:.2} MB with no file", m.whole as f64 / (1 << 20) as f64),
+    }
+}
+
+/// Groups `mappings` as [`mapped_file_group`] names them and returns how many
+/// groups there are beside the `limit` biggest, as the files line prints
+/// them: the biggest committed first, equal ones by name.
+fn format_mapped_files(mappings: &[Mapping], limit: usize) -> (usize, Vec<String>) {
+    let mut groups: HashMap<String, Group> = HashMap::new();
+    for m in mappings {
+        let group = groups.entry(mapped_file_group(m)).or_default();
+        group.count += 1;
+        group.committed += m.committed;
+        group.present += m.present;
+    }
+    let mut groups: Vec<(String, Group)> = groups.into_iter().collect();
+    groups.sort_by(|a, b| b.1.committed.cmp(&a.1.committed).then_with(|| a.0.cmp(&b.0)));
+    let total = groups.len();
+    let biggest = groups
+        .iter()
+        .take(limit)
+        .map(|(name, g)| {
+            format!("{name} ({} mapped): {} MB ({} MB in memory)", g.count, g.committed >> 20, g.present >> 20)
+        })
+        .collect();
+    (total, biggest)
 }
 
 /// A group of allocations of one kind and one whole size, for the sizes
@@ -1991,6 +2087,40 @@ pub(crate) fn log(frames: f64) {
             bytes as f64 / 1e6 / frames,
             us as f64 / 1e3 / frames
         );
+    }
+}
+
+#[cfg(test)]
+mod mapped_files_tests {
+    use super::{Mapping, format_mapped_files};
+
+    fn file(path: &str, committed: u64, present: u64) -> Mapping {
+        Mapping { path: Some(path.into()), whole: committed as usize, committed, present }
+    }
+
+    /// The shader cache's many files read as one group under their folder,
+    /// with no user name of the path in the line, and a section with no file
+    /// goes by its size.
+    #[test]
+    fn cache_files_group_by_folder_and_extension() {
+        let user = r"\Device\HarddiskVolume3\Users\someone\AppData\Local\NVIDIA\DXCache";
+        let mappings = [
+            file(&format!(r"{user}\a1.nvph"), 1 << 30, 512 << 20),
+            file(&format!(r"{user}\b2.NVPH"), 1 << 30, 256 << 20),
+            file(r"\Device\HarddiskVolume3\Games\pipelines.bin", 64 << 20, 64 << 20),
+            Mapping { path: None, whole: 32 << 20, committed: 32 << 20, present: 0 },
+        ];
+        let (total, biggest) = format_mapped_files(&mappings, 15);
+        assert_eq!(total, 3);
+        assert_eq!(
+            biggest,
+            [
+                r"DXCache\*.nvph (2 mapped): 2048 MB (768 MB in memory)",
+                r"Games\*.bin (1 mapped): 64 MB (64 MB in memory)",
+                "sections of 32.00 MB with no file (1 mapped): 32 MB (0 MB in memory)",
+            ]
+        );
+        assert!(!biggest.join("; ").contains("someone"));
     }
 }
 
