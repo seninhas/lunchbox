@@ -6,6 +6,27 @@ evidence from runs on the test PC, and whether it has been checked in game.
 Test PC: RTX 5070 Ti 16 GB, Ryzen 7 9800X3D, 32 GB RAM, Series X profile at 1440p with
 DLSS Quality, launched with `Play-MyRig.cmd`.
 
+## 2026-11-30
+
+### Open
+
+- **Upstream fixes from the 30 Nov sweep** (`descriptor/host.rs`, `host/send.rs`, `shadow.rs`,
+  `resource.rs`). None checked on the test PC.
+  - **Remapped-range history compacted once in a while** (`VICTORY_REMAP_SLACK`, on; `=0` as
+    before). Once its 32,768 ranges were full, every new range sorted and joined all the
+    unpublished ones under the lock the title's threads, the landing threads and the texture
+    pass share. It may now grow by half before compacting back. Upstream (#3650, #3877):
+    7.3 to 0.05 ms a frame on the landing thread, +4.2 % fps in an in-game A/B.
+  - **Remapped slots a table read lately are queued with a grace** (`VICTORY_REMAP_TABLED_GRACE=1`,
+    off). Without it they are left to their draw and never looked at again if only an indexed
+    read comes back: old texels (upstream #3551).
+  - **Send memory past what is kept is made at its own size**, not the next power of two
+    (a 2.1 GB world-load submission asked for 4 GiB; upstream #3729). Spares stay largest
+    first when one is taken (#3947).
+  - **A buffer's watch state only goes up** (`Shadow::update_free`): a plain store could take
+    a range found guarded by another thread back to watched (#3947).
+  - **A streamed-out texture let go forgets its last use**, as the other let-go paths do (#3531).
+
 ## 2026-11-29
 
 ### Open

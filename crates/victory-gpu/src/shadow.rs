@@ -6488,8 +6488,16 @@ impl Shadow {
             if let Some((now, written)) = crate::watch::writes(from, to, true) {
                 // (A range whose blocks rest after a write has no guard now.)
                 let next = if prev == GUARDED || crate::watch::guarded(from, to) { GUARDED } else { 1 };
-                if next != prev {
-                    self.watched.store(next, Ordering::Relaxed);
+                // Only ever up: another thread may have found the range
+                // guarded since `prev` was read, and a plain store of 1 here
+                // would take GUARDED back (`asked_ahead` then misses it).
+                // (Upstream pull request 3947.)
+                if next == GUARDED {
+                    if prev != GUARDED {
+                        self.watched.store(GUARDED, Ordering::Relaxed);
+                    }
+                } else if prev == 0 {
+                    let _ = self.watched.compare_exchange(0, 1, Ordering::Relaxed, Ordering::Relaxed);
                 }
                 let copied = self.copy_stale(from, to, now, &written);
                 self.refresh_check(from, to);
