@@ -37,6 +37,43 @@ DLSS Quality, launched with `Play-MyRig.cmd`.
     `VICTORY_UNREAD_NO_BACK=1`, comparing fps and looking for stale-data glitches
     (flicker, wrong exposure, black cutscenes) and fall-back warnings.
 
+- **Upstream CPU hot-path batch** (`watch.rs`, `shadow.rs`, `texture.rs`,
+  `descriptor/host.rs`; upstream #2971, #2854, #2834, #2814, #2795, #2604, #2530, #2607).
+  Unverified on the test PC.
+  - **Problem:** in run U the layer sat near 30 fps or lower in busy scenes (montage
+    5 to 15 fps, boat 11 to 16 fps). Much of the frame goes to tracking the title's
+    writes to memory and copying changed pages to the card.
+  - **Fix:** eight upstream changes to that path, ported as they are:
+    - written page parts are joined into copy runs;
+    - split write-watch retries stay inside their merged range;
+    - ranges the kernel refused are not asked about again (`VICTORY_REFUSED_KEEP`);
+    - the fault-ask wait spins briefly before it yields;
+    - a texture refresh checks for newer writes without copying page records;
+    - `ask_once` takes a single pass;
+    - the shadow refresh drops repeated locks, allocations and per-page counter churn;
+    - unpublished RemapQueue bursts are compacted.
+  - **Left out:** #2116 (an SSE2 copy for Zen 2; the test PC is Zen 5) and #2509
+    (parallel small copies, which conflicts with our `host/send.rs`).
+  - **What to check:** an A/B against main in the same scenes: fps in the montage and
+    on the boat, frame time, no new hang, and no stale or corrupt textures.
+
+- **Preload: a short list of used pipelines no longer skips the full warm-up**
+  (`apps/victory/src/warm.rs`; upstream #3156). Unverified on the test PC.
+  - **Problem:** when an earlier run left a list of pipelines it used, the preload built
+    only those. A run that ended early leaves a short list, so the next run skips the
+    full warm-up and builds the rest during play, which shows as stutter and low fps in
+    busy scenes such as the montage.
+  - **Fix:** the used list replaces the full warm-up only when it holds at least 1,000
+    pipelines (`VICTORY_PRELOAD_USED_MIN` sets the number). A shorter list falls back to
+    every known pipeline. `--used` still skips the full warm-up.
+  - **What to check:** the preload line in the log says which list it used, and the
+    montage shows fewer pipeline builds during play.
+  - **CI:** two timing tests that failed now and then, in code this change does not touch,
+    are made reliable. The range-lock read test runs alone in a child process, since
+    other tests' whole-memory remappings refused its reads. The shared-scratch test holds
+    its flight on the card behind a fence until the pass is sent, so the fill count no
+    longer depends on how fast the card finishes the copies.
+
 ### Merged after run T
 
 Run T (#23, #24 and #25 together): COPY_DEST errors 0, no hang, clean close, no
