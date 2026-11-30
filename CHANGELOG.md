@@ -8,6 +8,25 @@ DLSS Quality, launched with `Play-MyRig.cmd`.
 
 ## 2026-11-29
 
+### Open
+
+- **Preload: a short list of used pipelines no longer skips the full warm-up**
+  (`apps/victory/src/warm.rs`; upstream #3156). Unverified on the test PC.
+  - **Problem:** when an earlier run left a list of pipelines it used, the preload built
+    only those. A run that ended early leaves a short list, so the next run skips the
+    full warm-up and builds the rest during play, which shows as stutter and low fps in
+    busy scenes such as the montage.
+  - **Fix:** the used list replaces the full warm-up only when it holds at least 1,000
+    pipelines (`VICTORY_PRELOAD_USED_MIN` sets the number). A shorter list falls back to
+    every known pipeline. `--used` still skips the full warm-up.
+  - **What to check:** the preload line in the log says which list it used, and the
+    montage shows fewer pipeline builds during play.
+  - **CI:** two timing tests that failed now and then, in code this change does not touch,
+    are made reliable. The range-lock read test runs alone in a child process, since
+    other tests' whole-memory remappings refused its reads. The shared-scratch test holds
+    its flight on the card behind a fence until the pass is sent, so the fill count no
+    longer depends on how fast the card finishes the copies.
+
 ### Merged after run T
 
 Run T (#23, #24 and #25 together): COPY_DEST errors 0, no hang, clean close, no
