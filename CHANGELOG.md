@@ -6,6 +6,27 @@ evidence from runs on the test PC, and whether it has been checked in game.
 Test PC: RTX 5070 Ti 16 GB, Ryzen 7 9800X3D, 32 GB RAM, Series X profile at 1440p with
 DLSS Quality, launched with `Play-MyRig.cmd`.
 
+## 2026-11-30
+
+### Open
+
+- **A page remap waits only for flights that write its pages** (`host.rs`
+  `land_before_remap`, `host/card_steps.rs`). Off by default; unverified on the test PC.
+  - **Why:** with the relay, the title's page remaps (`CopyPageMappingsBatchX`, from its two
+    streaming threads) also waited whenever the relay thread was landing anything, whatever
+    that landing wrote. In run V that was 0.5 waits a frame and 3.9 ms a frame of waiting
+    for the card, all of it these remaps: texture streaming held back, not the frame.
+  - **What:** with the switch, a remap waits only while something in the air or being
+    landed writes its pages: the shader-written ranges as before, plus texture read-backs,
+    copies done on the card and bottom-of-pipe writes, which the old wait did not look at
+    for flights still in the air. Needs `VICTORY_CARD_STEPS` (Play-MyRig sets 2); without
+    it the wait is as before.
+  - **Switch:** `VICTORY_REMAP_WAIT_EXACT=1`.
+  - **What to check:** the new "the title's page remaps with flights in the air" line,
+    with the switch off first: how many of the remaps were held only by a landing of
+    other memory, and the ms the streaming threads waited. With it on, that wait should
+    fall, and textures should arrive sooner, with no wrong or flickering textures.
+
 ## 2026-11-29
 
 ### Open

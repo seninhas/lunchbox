@@ -5466,22 +5466,75 @@ pub(crate) fn land_before_remap(address: u64, len: u64) {
         return;
     }
     let (from, to) = (address as usize, address.saturating_add(len) as usize);
+    // With the relay and [`remap_wait_exact`]: only what is in the air or
+    // being landed and writes these pages holds the remap, not a landing of
+    // other memory under way.
+    let exact = relay() && remap_wait_exact();
     let pending = {
         let line = line();
-        line.settling || touches(&line.written, from, to)
+        let touched = touches(&line.written, from, to);
+        // (Asked only where it decides something: under a landing, or for
+        // the switch.)
+        let writes = || touched || card_steps::stage() > 0 && card_steps::writes_into(&line, from, to);
+        // Counted whether the switch is on or not: how many remaps a landing
+        // elsewhere held, which the switch lets go at once.
+        REMAP_WAITS[0].fetch_add(1, Ordering::Relaxed);
+        let elsewhere = line.settling && card_steps::stage() > 0 && !writes();
+        if elsewhere {
+            REMAP_WAITS[1].fetch_add(1, Ordering::Relaxed);
+        }
+        if exact { !elsewhere && (line.settling || writes()) } else { line.settling || touched }
     };
     if !pending {
         return;
     }
     LATE_STATS[18].fetch_add(1, Ordering::Relaxed);
-    if relay() {
+    if exact {
+        let waiting = std::time::Instant::now();
+        relay_wait(WHY_SYNC, |line| !touches(&line.written, from, to) && !card_steps::writes_into(line, from, to));
+        REMAP_WAITS[2].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
+    } else if relay() {
         // Only until the flights that may write there have landed (the
         // thread that lands them works `written` out anew from those still
         // in the air).
+        let waiting = std::time::Instant::now();
         relay_wait(WHY_SYNC, |line| !line.settling && !touches(&line.written, from, to));
+        REMAP_WAITS[2].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
     } else {
         settle_now(WHY_SYNC);
     }
+}
+
+/// Remaps looked at by [`land_before_remap`] with flights in the air; of
+/// them, those that found a landing under way and nothing in the air or
+/// being landed that writes their pages (held for nothing, unless
+/// [`remap_wait_exact`]); and the microseconds the title's threads stood in
+/// the waits. For the frame-rate line.
+static REMAP_WAITS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Whether a remap of title pages waits with the relay only for flights,
+/// in the air or being landed, that write those pages
+/// (`VICTORY_REMAP_WAIT_EXACT=1`; off by default).
+///
+/// Without it [`land_before_remap`] also waits whenever the relay thread is
+/// landing anything (`Line::settling`), whatever those flights write. The
+/// relay lands nearly all the time in play (run V: 12 ms a frame copying
+/// back), and the title's remaps come from its two streaming threads
+/// (`CopyPageMappingsBatchX`, `crate::queue`): run V counted 0.5 such
+/// waits a frame and 3.9 ms a frame waiting for the card in them, all of
+/// them on those threads, i.e. texture streaming held back, not the frame.
+///
+/// Why it holds: with the relay, `Line::written` is worked out anew only
+/// after a landing ends, so while one is under way it still holds the
+/// flights being landed; and what those flights write beyond it (texture
+/// read-backs into title memory, copies done on the card, bottom-of-pipe
+/// writes) is in `Line::landing` with `VICTORY_CARD_STEPS`, and in the line
+/// itself for those still in the air ([`card_steps::writes_into`]). The
+/// wait as it was did not look at those in the line at all: this one does.
+/// Without `VICTORY_CARD_STEPS` (`Line::landing` empty) it stays as before.
+fn remap_wait_exact() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| card_steps::stage() > 0 && std::env::var_os("VICTORY_REMAP_WAIT_EXACT").is_some_and(|v| v == "1"))
 }
 
 /// [`settle_now`] at a present, and for a fence the title blocks on.
@@ -6134,6 +6187,17 @@ fn late_line(frames: f64) {
         s[13],
         s[14],
     );
+    let remaps = REMAP_WAITS.each_ref().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames);
+    if remaps[0] > 0.0 {
+        tracing::info!(
+            "the title's page remaps with flights in the air, per frame: {:.1}, {:.1} of them under a landing of other memory \
+             (held for it unless VICTORY_REMAP_WAIT_EXACT=1: {}), {:.1} ms its threads waited for landings",
+            remaps[0],
+            remaps[1],
+            if relay() && remap_wait_exact() { "on" } else { "off" },
+            remaps[2] / 1000.0,
+        );
+    }
     if send_free_first() {
         let f: Vec<f64> = FREE_FIRST.iter().map(|f| f.swap(0, Ordering::Relaxed) as f64 / frames).collect();
         tracing::info!(

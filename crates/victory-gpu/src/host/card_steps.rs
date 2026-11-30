@@ -383,6 +383,38 @@ pub(super) fn writers(items: &[Late]) -> Vec<Writer> {
     out
 }
 
+/// Whether anything in `line` writes title memory in `[from, to)`: the
+/// flights still in the air, as [`writers`] names what they write, and those
+/// being landed now (`line.landing`, filled at this stage). For
+/// [`super::land_before_remap`]'s exact wait (`VICTORY_REMAP_WAIT_EXACT`):
+/// nothing is made, the line's lock is held by the caller.
+pub(super) fn writes_into(line: &Line, from: usize, to: usize) -> bool {
+    let hits = |a: usize, b: usize| a < to && b > from;
+    if from >= to {
+        return false;
+    }
+    if line.landing.iter().any(|w| hits(w.from, w.to)) {
+        return true;
+    }
+    line.line.iter().any(|item| match item {
+        Late::Run(flight) => {
+            flight.back.iter().any(|(_, ranges)| ranges.iter().any(|&(a, b)| hits(a, b)))
+                || flight.texture_back_ranges.iter().any(|&(a, b)| hits(a, b))
+                || flight.own.iter().any(|own| own.copied.iter().any(|(_, a, b)| hits(*a, *b)))
+                || flight.order.iter().any(|&i| {
+                    flight.lists[i]
+                        .host()
+                        .deferred()
+                        .backs
+                        .iter()
+                        .any(|&(_, at, [row, rows, pitch])| hits(at, at + rows.saturating_sub(1) * pitch + row))
+                })
+        }
+        Late::Write(at, _, bytes) => hits(*at, *at + *bytes),
+        Late::Signal(..) => false,
+    })
+}
+
 /// The destinations of copies done here that have not landed.
 pub(super) fn copies(line: &Line) -> Vec<Writer> {
     if stage() < 2 {
