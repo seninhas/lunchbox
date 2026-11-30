@@ -1803,7 +1803,12 @@ pub(crate) struct HostList {
     /// Its command allocator and when it was made ([`now_ms`]): with
     /// [`allocator_trim`] a reset now and then takes a new one, and the old
     /// one, which keeps the most memory its list ever recorded into it, goes.
-    allocator: Mutex<(ID3D12CommandAllocator, u64)>,
+    /// None while the list is parked ([`HostList::park`]): closed and idle,
+    /// its allocator given to the shared pool ([`allocator_share`]).
+    allocator: Mutex<(Option<ID3D12CommandAllocator>, u64)>,
+    /// Parked ([`HostList::park`]): closed, with no allocator, until a reset
+    /// opens it again with one from the shared pool.
+    parked: std::sync::atomic::AtomicBool,
     pub(crate) list: ID3D12GraphicsCommandList,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
@@ -1974,6 +1979,20 @@ fn fresh_open_line(frames: f64) {
     }
 }
 
+/// [`ALLOCATOR_SHARES`] since the start, beside the frame-rate line, with
+/// [`allocator_share`] on.
+fn allocator_share_line() {
+    if !allocator_share() {
+        return;
+    }
+    let [parked, taken, made, gone] = [0, 1, 2, 3].map(|i| ALLOCATOR_SHARES[i].load(Ordering::Relaxed));
+    let ready = SHARED_ALLOCATORS.lock().unwrap_or_else(|e| e.into_inner()).len();
+    tracing::info!(
+        "shared host allocators (VICTORY_ALLOCATOR_SHARE), since the start: {parked} idle lists parked, {taken} allocators \
+         taken from the pool, {made} made because it was empty, {gone} let go because it was full; {ready} ready now"
+    );
+}
+
 /// Whether a host list's prelude is made when the list first needs one. A
 /// prelude runs the texture transitions and twin copies a list needs before
 /// it; lists that name no texture never have one, and every host list was
@@ -2019,6 +2038,90 @@ pub(crate) fn allocator_trim() -> Option<u64> {
 /// Since the start: host list allocators and prelude allocators taken anew
 /// ([`allocator_trim`]).
 pub(crate) static ALLOCATOR_TRIMS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Whether host lists that go idle give their command allocator to one
+/// pool all lists share (`VICTORY_ALLOCATOR_SHARE=1`; off by default).
+///
+/// Why: a D3D12 command allocator keeps the memory of the most its list
+/// ever recorded into it, a reset gives none of it back, and releasing it
+/// gives back very little. On the test PC (RTX 5070 Ti, 30 Nov 2026,
+/// `host::sizing`, sizing run 2): 1,600 allocators that had each recorded
+/// 12,000 commands held 20.7 GB of private memory, 12.9 MB each; resetting
+/// them all gave back nothing (+1 MB), releasing them 787 MB. The same
+/// recordings through 48 allocators used one after another took 22 MB
+/// more. So what counts is how many allocators hold a recording's memory
+/// at once, and every host list holds one at all times: run W1 kept 1,580
+/// host lists alive, up to 512 of them idle in `crate::list`'s pool, each
+/// with the allocator of its busiest recording.
+///
+/// With the switch, a list that goes idle is parked ([`HostList::park`]):
+/// closed, its allocator reset and given to this pool, so idle lists hold
+/// none. A list taken from the idle pool takes an allocator from here,
+/// the one given back last first; past [`shared_allocators_kept`] the ones
+/// given back go (their memory to the driver, which hands it to the next
+/// allocator that needs it). Lists the title holds open keep their own as
+/// before, so this pairs with `VICTORY_LIST_LAZY=1`, which leaves a
+/// submitted title list with no host list until its reset.
+pub(crate) fn allocator_share() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_ALLOCATOR_SHARE").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!(kept = shared_allocators_kept(), "idle host lists give their allocators to a shared pool (VICTORY_ALLOCATOR_SHARE)");
+        }
+        on
+    })
+}
+
+/// The most allocators the shared pool keeps ready
+/// (`VICTORY_ALLOCATOR_SHARE_KEEP`, 64, 0 to 4096): about the lists that
+/// begin recording between two landings of flights.
+fn shared_allocators_kept() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_ALLOCATOR_SHARE_KEEP").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(64usize).min(4096)
+    })
+}
+
+/// The shared pool's allocators, each reset and ready ([`allocator_share`]).
+static SHARED_ALLOCATORS: Mutex<Vec<ID3D12CommandAllocator>> = Mutex::new(Vec::new());
+
+/// Since the start, with [`allocator_share`]: lists parked, allocators taken
+/// from the pool, made because it was empty, and let go because it was full.
+pub(crate) static ALLOCATOR_SHARES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// An allocator from the shared pool, or a new one if it is empty.
+fn take_shared_allocator() -> windows::core::Result<ID3D12CommandAllocator> {
+    if let Some(allocator) = SHARED_ALLOCATORS.lock().unwrap_or_else(|e| e.into_inner()).pop() {
+        ALLOCATOR_SHARES[1].fetch_add(1, Ordering::Relaxed);
+        return Ok(allocator);
+    }
+    let host = host().ok_or_else(|| windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL))?;
+    ALLOCATOR_SHARES[2].fetch_add(1, Ordering::Relaxed);
+    // SAFETY: plain object creation.
+    unsafe { host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }
+}
+
+/// `allocator`, whose last commands have run and whose list is closed, to
+/// the shared pool: reset, or let go if the pool is full or it does not
+/// reset.
+fn give_shared_allocator(allocator: ID3D12CommandAllocator) {
+    ALLOCATOR_SHARES[0].fetch_add(1, Ordering::Relaxed);
+    // SAFETY: no list records into it and what it held has run.
+    if unsafe { allocator.Reset() }.is_err() {
+        ALLOCATOR_SHARES[3].fetch_add(1, Ordering::Relaxed);
+        retire(allocator);
+        return;
+    }
+    let mut pool = SHARED_ALLOCATORS.lock().unwrap_or_else(|e| e.into_inner());
+    if pool.len() < shared_allocators_kept() {
+        pool.push(allocator);
+    } else {
+        drop(pool);
+        ALLOCATOR_SHARES[3].fetch_add(1, Ordering::Relaxed);
+        retire(allocator);
+    }
+}
 
 /// With [`allocator_trim`]: `allocator`, made at `made`, is replaced by a
 /// new one if it is old enough, and the old one is retired. Whether it was
@@ -6730,7 +6833,8 @@ impl Host {
             // The list is open and empty: its run is timed from here.
             let meter = crate::cardmeter::begin(&list, crate::cardmeter::Kind::Lists).raw();
             Ok(HostList {
-                allocator: Mutex::new((allocator, now_ms())),
+                allocator: Mutex::new((Some(allocator), now_ms())),
+                parked: std::sync::atomic::AtomicBool::new(false),
                 list,
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
@@ -9945,14 +10049,31 @@ impl HostList {
             // (`VICTORY_ALLOCATOR_TRIM=1`: an old allocator is taken anew
             // here, where it holds nothing that runs; memory stack by
             // skornuta, skornuta/victory-memory-stack 57fb136, GPL-3.0.)
-            let mut allocator = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
-            let (allocator, made) = &mut *allocator;
-            let fresh = allocator_refresh(allocator, made, &ALLOCATOR_TRIMS[0]);
-            // SAFETY: the list is not executing; a fresh allocator is new
-            // and empty.
-            if !fresh && let Err(e) = unsafe { allocator.Reset() } {
-                fail(format_args!("{}", reset_error("allocator", &e)));
-            }
+            let mut slot = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
+            let (allocator, made) = &mut *slot;
+            let allocator = match allocator {
+                // A parked list: one from the shared pool, ready (reset when
+                // it was given back, or new).
+                None => {
+                    self.parked.store(false, Ordering::Relaxed);
+                    match take_shared_allocator() {
+                        Ok(taken) => {
+                            *made = now_ms();
+                            allocator.insert(taken)
+                        }
+                        Err(e) => fail(format_args!("{}", reset_error("allocator", &e))),
+                    }
+                }
+                Some(allocator) => {
+                    let fresh = allocator_refresh(allocator, made, &ALLOCATOR_TRIMS[0]);
+                    // SAFETY: the list is not executing; a fresh allocator is new
+                    // and empty.
+                    if !fresh && let Err(e) = unsafe { allocator.Reset() } {
+                        fail(format_args!("{}", reset_error("allocator", &e)));
+                    }
+                    allocator
+                }
+            };
             // SAFETY: the list is not executing and its allocator is ready.
             if let Err(e) = unsafe { self.list.Reset(&*allocator, None) } {
                 fail(format_args!("{}", reset_error("list", &e)));
@@ -9967,6 +10088,33 @@ impl HostList {
         }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
+    }
+
+    /// With [`allocator_share`]: [`HostList::reset`], then the list closed
+    /// and its allocator, reset again, given to the shared pool. Only after
+    /// the list's last submission finished, as for a reset. A parked list
+    /// holds no allocator; the next reset ([`crate::list`] `fresh_list`)
+    /// opens it with one from the pool.
+    pub(crate) fn park(&self) {
+        self.reset();
+        // SAFETY: our list, open and holding nothing that runs (the reset
+        // left only the card meter's opening query in it, which goes unrun:
+        // the meter reads such a pair as never written).
+        if let Err(e) = unsafe { self.list.Close() } {
+            // Left open with its allocator: it stays a plain idle list.
+            tracing::warn!(error = %e, "a host list to park did not close; kept with its allocator");
+            return;
+        }
+        let taken = self.allocator.lock().unwrap_or_else(|e| e.into_inner()).0.take();
+        self.parked.store(true, Ordering::Relaxed);
+        if let Some(allocator) = taken {
+            give_shared_allocator(allocator);
+        }
+    }
+
+    /// Whether the list is parked ([`HostList::park`]).
+    pub(crate) fn parked(&self) -> bool {
+        self.parked.load(Ordering::Relaxed)
     }
 
     /// Something changed in this list that bringing a draw's textures and
@@ -13903,6 +14051,7 @@ impl Meter {
         crate::shadow::back_line(frames);
         submit_split_line(frames);
         fresh_open_line(frames);
+        allocator_share_line();
         crate::mesh_rest::line(frames);
         crate::heap_marks::line(frames);
         #[cfg(feature = "diagnostics")]
@@ -17459,3 +17608,36 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
     }
 }
 
+
+#[cfg(test)]
+mod allocator_share_tests {
+    use super::{SHARED_ALLOCATORS, host};
+
+    /// A parked list holds no allocator and gives its own to the shared
+    /// pool; its next reset opens it with one from there, and it records and
+    /// parks again as before ([`super::HostList::park`]).
+    #[test]
+    fn a_parked_list_gives_its_allocator_and_takes_one_back() {
+        let Some(host) = host() else {
+            eprintln!("no host GPU");
+            return;
+        };
+        let list = host.new_list().expect("a host list");
+        list.close();
+        let before = SHARED_ALLOCATORS.lock().unwrap_or_else(|e| e.into_inner()).len();
+        list.park();
+        assert!(list.parked());
+        assert!(list.allocator.lock().unwrap_or_else(|e| e.into_inner()).0.is_none(), "a parked list holds none");
+        let given = SHARED_ALLOCATORS.lock().unwrap_or_else(|e| e.into_inner()).len();
+        assert!(given == before + 1 || given == super::shared_allocators_kept(), "given to the pool, unless it was full");
+        list.reset();
+        assert!(!list.parked());
+        assert!(list.allocator.lock().unwrap_or_else(|e| e.into_inner()).0.is_some(), "open again with one");
+        // It records as any list does.
+        // SAFETY: an open list of ours.
+        unsafe { list.list.SetMarker(0, None, 0) };
+        list.close();
+        list.park();
+        assert!(list.parked());
+    }
+}

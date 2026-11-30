@@ -6,6 +6,29 @@ evidence from runs on the test PC, and whether it has been checked in game.
 Test PC: RTX 5070 Ti 16 GB, Ryzen 7 9800X3D, 32 GB RAM, Series X profile at 1440p with
 DLSS Quality, launched with `Play-MyRig.cmd`.
 
+## 2026-11-30
+
+### Open
+
+- **Idle host lists share their command allocators** (`host.rs`, `list.rs`;
+  `VICTORY_ALLOCATOR_SHARE=1`, off by default). Unverified in game.
+  - **Why:** a D3D12 command allocator keeps the memory of its biggest recording, a
+    reset gives none of it back, and releasing it gives back little. On the test PC
+    (sizing run 2, game closed), 1,600 allocators that had each recorded 12,000
+    commands held 20.7 GB of private memory, about 12.9 MB each. Resetting them gave
+    back nothing, and releasing them gave back 787 MB. The same work through 48
+    allocators reused in turn took 22 MB. Run W1 kept 1,580 host lists alive, up to
+    512 of them idle in the list pool, each holding its own allocator.
+  - **What:** with the switch, a host list that goes idle is parked: closed, with its
+    allocator reset and given to one shared pool. When the list is taken again, it
+    opens with an allocator from that pool. The pool keeps up to
+    `VICTORY_ALLOCATOR_SHARE_KEEP` (64), and lets go of the rest. It pairs with
+    `VICTORY_LIST_LAZY=1`, which leaves a submitted title list with no host list until
+    its reset.
+  - **What to check:** the "shared host allocators" line (lists parked, taken from the
+    pool, made, let go), and private memory, commit and free RAM against W2's
+    settings without the switch.
+
 ## 2026-11-29
 
 ### Open
