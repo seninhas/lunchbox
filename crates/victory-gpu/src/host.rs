@@ -787,6 +787,7 @@ fn memory_now(video: Option<[u64; 4]>) {
         budget >> 20,
         shared >> 20
     );
+    crate::alive::line();
 }
 
 /// The number of the newest submission begun, and of the newest of which all
@@ -13158,6 +13159,18 @@ impl Host {
         crate::texback::take_read_back(self, size)
     }
 
+    /// [`Host::read_back_buffer_made`], counted while it lives by the code that
+    /// asked for it ([`crate::alive`]).
+    #[track_caller]
+    pub(crate) fn read_back_buffer(&self, size: u64) -> Option<ID3D12Resource> {
+        let at = std::panic::Location::caller();
+        let made = self.read_back_buffer_made(size);
+        if let Some(buffer) = &made {
+            crate::alive::resource(buffer, at);
+        }
+        made
+    }
+
     /// A buffer in the upload heap, mapped for writing.
     /// A buffer of `size` bytes the card writes and we read (a read back),
     /// in the state copies into it need. One made before is given again when
@@ -13174,7 +13187,7 @@ impl Host {
     /// for it. Now buffers up to
     /// `LARGEST` are kept, up to `KEPT_BYTES` in all, and one nobody holds
     /// makes room for a new size when the pool is full.
-    pub(crate) fn read_back_buffer(&self, size: u64) -> Option<ID3D12Resource> {
+    pub(crate) fn read_back_buffer_made(&self, size: u64) -> Option<ID3D12Resource> {
         /// Buffers up to this size are kept: up to 16 MiB rounded up to a
         /// power of two from 64 KiB, larger ones to a multiple of 8 MiB.
         const LARGEST: u64 = 256 << 20;
@@ -13282,6 +13295,7 @@ impl Host {
     /// PC's own memory is short, and keeps some when plenty of it is free, that budget can
     /// run out first. With 15.7 GB of RAM, 368 buffers of 256 KiB were refused in 4 s at
     /// world load and the run ended there (#944).
+    #[track_caller]
     pub(crate) fn upload_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         // (cut from a block, if it is small enough: `crate::pool::cpu_buffer`)
         if let Some(cut) = crate::pool::cpu_buffer(&self.device, crate::pool::CpuBuffer::Upload, size) {
@@ -13290,8 +13304,20 @@ impl Host {
         self.upload_buffer_own(size)
     }
 
-    /// [`Host::upload_buffer`] as an allocation of its own.
+    /// [`Host::upload_buffer_own_made`], counted while it lives by the code that
+    /// asked for it ([`crate::alive`]).
+    #[track_caller]
     pub(crate) fn upload_buffer_own(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        let at = std::panic::Location::caller();
+        let made = self.upload_buffer_own_made(size);
+        if let Some((buffer, _)) = &made {
+            crate::alive::resource(buffer, at);
+        }
+        made
+    }
+
+    /// [`Host::upload_buffer`] as an allocation of its own.
+    pub(crate) fn upload_buffer_own_made(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         MADE[0].fetch_add(1, Ordering::Relaxed);
         MADE[1].fetch_add(size, Ordering::Relaxed);
         let (made, freed) = make_or_free_and_retry(|| self.make_upload_buffer(size), free_all_spares);
@@ -13393,9 +13419,21 @@ impl Host {
         })
     }
 
+    /// [`Host::writeback_upload_buffer_made`], counted while it lives by the code that
+    /// asked for it ([`crate::alive`]).
+    #[track_caller]
+    pub(crate) fn writeback_upload_buffer(&self, size: u64) -> windows::core::Result<(ID3D12Resource, *mut u8)> {
+        let at = std::panic::Location::caller();
+        let made = self.writeback_upload_buffer_made(size);
+        if let Ok((buffer, _)) = &made {
+            crate::alive::resource(buffer, at);
+        }
+        made
+    }
+
     /// CPU-cached (`WRITE_BACK`, `L0`) GPU buffer in `COMMON` state; returns
     /// the raw error so [`Host::upload_buffer_maybe_wb`] can fall back cleanly.
-    pub(crate) fn writeback_upload_buffer(&self, size: u64) -> windows::core::Result<(ID3D12Resource, *mut u8)> {
+    pub(crate) fn writeback_upload_buffer_made(&self, size: u64) -> windows::core::Result<(ID3D12Resource, *mut u8)> {
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_CUSTOM,
             CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
@@ -13455,6 +13493,7 @@ impl Host {
 
     /// Allocates a write-back `L0` buffer when `wb` is requested and supported,
     /// otherwise falls back to [`Host::upload_buffer`]. Returns `(buffer, ptr, is_wb)`.
+    #[track_caller]
     pub(crate) fn upload_buffer_maybe_wb(&self, size: u64, wb: bool) -> Option<(ID3D12Resource, *mut u8, bool)> {
         use windows::Win32::Foundation::{E_INVALIDARG, E_NOTIMPL};
         static WB_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
@@ -15554,6 +15593,7 @@ impl Host {
     /// it is fast too) and shaders read and write: for host copies of title
     /// memory that shaders write, which upload memory cannot be. Starts in
     /// the common state (buffers move out of it implicitly).
+    #[track_caller]
     pub(crate) fn shared_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         // (one made ahead, if it is of that size and one is in store: `crate::ahead`)
         if size == crate::ahead::SIZE
@@ -15565,6 +15605,7 @@ impl Host {
     }
 
     /// [`Host::shared_buffer`], made now.
+    #[track_caller]
     pub(crate) fn shared_buffer_now(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         // (cut from a block, if it is small enough: `crate::pool::cpu_buffer`)
         if let Some(cut) = crate::pool::cpu_buffer(&self.device, crate::pool::CpuBuffer::Shared, size) {
@@ -15573,8 +15614,20 @@ impl Host {
         self.shared_buffer_own(size)
     }
 
-    /// [`Host::shared_buffer_now`] as an allocation of its own.
+    /// [`Host::shared_buffer_own_made`], counted while it lives by the code that
+    /// asked for it ([`crate::alive`]).
+    #[track_caller]
     pub(crate) fn shared_buffer_own(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        let at = std::panic::Location::caller();
+        let made = self.shared_buffer_own_made(size);
+        if let Some((buffer, _)) = &made {
+            crate::alive::resource(buffer, at);
+        }
+        made
+    }
+
+    /// [`Host::shared_buffer_now`] as an allocation of its own.
+    pub(crate) fn shared_buffer_own_made(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         MADE[2].fetch_add(1, Ordering::Relaxed);
         MADE[3].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
@@ -15655,10 +15708,22 @@ impl Host {
         })
     }
 
+    /// [`Host::mapped_card_buffer_made`], counted while it lives by the code that
+    /// asked for it ([`crate::alive`]).
+    #[track_caller]
+    pub(crate) fn mapped_card_buffer(&self, size: u64, written: bool) -> Option<(ID3D12Resource, *mut u8)> {
+        let at = std::panic::Location::caller();
+        let made = self.mapped_card_buffer_made(size, written);
+        if let Some((buffer, _)) = &made {
+            crate::alive::resource(buffer, at);
+        }
+        made
+    }
+
     /// A buffer in the card's own memory that the CPU maps, shaders read and
     /// (with `written`) may write. The CPU should only write it: a read of the
     /// mapping crosses the bus a few bytes at a time.
-    pub(crate) fn mapped_card_buffer(&self, size: u64, written: bool) -> Option<(ID3D12Resource, *mut u8)> {
+    pub(crate) fn mapped_card_buffer_made(&self, size: u64, written: bool) -> Option<(ID3D12Resource, *mut u8)> {
         if !self.mapped_card_memory() {
             return None;
         }
@@ -15728,6 +15793,7 @@ impl Host {
 
     /// A device-local buffer shaders may write (unordered access) and indirect
     /// execution may read, starting in the common state.
+    #[track_caller]
     pub(crate) fn uav_buffer(&self, size: u64) -> Option<ID3D12Resource> {
         // (one made ahead, if title buffers already want card copies and one is in store)
         if size == crate::ahead::SIZE
@@ -15738,8 +15804,20 @@ impl Host {
         self.uav_buffer_now(size)
     }
 
-    /// [`Host::uav_buffer`], made now.
+    /// [`Host::uav_buffer_now_made`], counted while it lives by the code that
+    /// asked for it ([`crate::alive`]).
+    #[track_caller]
     pub(crate) fn uav_buffer_now(&self, size: u64) -> Option<ID3D12Resource> {
+        let at = std::panic::Location::caller();
+        let made = self.uav_buffer_now_made(size);
+        if let Some(buffer) = &made {
+            crate::alive::resource(buffer, at);
+        }
+        made
+    }
+
+    /// [`Host::uav_buffer`], made now.
+    pub(crate) fn uav_buffer_now_made(&self, size: u64) -> Option<ID3D12Resource> {
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {

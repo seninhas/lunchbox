@@ -8,6 +8,24 @@ DLSS Quality, launched with `Play-MyRig.cmd`.
 
 ## 2026-11-29
 
+### Open
+
+- **Our D3D12 memory alive, by where it was made** (`alive.rs`; diagnostics). Unverified on
+  the test PC.
+  - **Why:** in run V, 13.0 GB of write-combined memory at host addresses and 9.0 GB of
+    private memory were not split by any counter. The layer counted what it had made
+    (upload buffers 8.4 GB, shared 11.6 GB, card 58.5 GB since the start), not what was
+    still alive.
+  - **What:** every committed buffer the host makes (upload, write-back upload, shared,
+    mapped card, card, readback), every host texture, and the pool's blocks are counted
+    while they live, by the line of code that asked for them and by kind of memory. A
+    private-data object of ours is released with each one and takes it off the count.
+    Every 10 s, a line gives the totals by kind and the 25 places that hold the most.
+  - **Switch:** on in diagnostics builds (`VICTORY_ALIVE_BYTES=0` turns it off); release
+    builds with `VICTORY_ALIVE_BYTES=1`.
+  - **What to check:** the "our D3D12 memory alive" line next to the memory map: how much
+    of the 13 GB write-combined memory it accounts for, and which places hold it.
+
 ### Merged after run T
 
 Run T (#23, #24 and #25 together): COPY_DEST errors 0, no hang, clean close, no

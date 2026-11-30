@@ -4236,6 +4236,7 @@ fn host_texture_as(
         texture = None;
     }
     if let Some(t) = &texture {
+        crate::alive::resource(t, std::panic::Location::caller());
         crate::host::name(t, || {
             format!("texture {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags)
         });
