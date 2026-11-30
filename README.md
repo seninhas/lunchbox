@@ -522,6 +522,13 @@ copy victory.example.toml victory.toml      # then set game_dir to your dump's f
 scripts\play-nvidia.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe'
 ```
 
+Or, in one go: `Install-Local.cmd -GameDir 'D:\Games\MyDump' -Dlss`
+(`scripts\install-local.ps1`) checks the PC (x64, AVX2, RAM, GPU), installs
+rustup and the Visual Studio C++ build tools with winget when they are missing,
+installs the pinned toolchain, writes `victory.toml`, installs the asset-policy
+git hook, builds `target\release\victory.exe` and fetches NVIDIA's files (and,
+on Windows 10, the D3D12 runtime). `-CheckOnly` reports without changing anything.
+
 The first start builds the layer (a few minutes). `Get-NVIDIA-DLSS.cmd` gets
 NVIDIA's files from
 [NVIDIA-RTX/Streamline](https://github.com/NVIDIA-RTX/Streamline) into
