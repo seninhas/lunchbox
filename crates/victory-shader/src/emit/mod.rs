@@ -136,7 +136,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
 pub use sampler::StaticSampler;
-pub use lower::{host_settings, lds_clamped, lds_clamped_mesh, sampled_marks_on, set_host_max_wave, set_host_rdna, with_pixel_mask, with_program};
+pub use lower::{host_settings, lds_clamped, lds_clamped_mesh, sampled_marks_on, set_host_max_wave, set_host_nvidia, set_host_rdna, with_pixel_mask, with_program};
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, PAIR_MISS_ENTRIES, ROOT_CBV_SPACE, SAMPLED_MARKS, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEET, SLOT_MEMORY, SLOT_PAIR_MISSES, SLOT_SAMPLED, SLOT_STRIDES,
@@ -419,6 +419,34 @@ pub fn rdna_float() -> u32 {
     })
 }
 
+/// On an NVIDIA host ([`set_host_nvidia`]): which of [`rdna`]'s forms are written all the
+/// same, each kept only where it gives the console's result to the bit on the card
+/// (`valu_tests::host_forms_give_what_the_spelled_out_ones_give`); the legacy product then
+/// asks its factors whether one is 0 even where they are bounded ([`rdna::ZERO_SIGN`]), so its
+/// zeros are the hardware's. Never [`rdna::FRACT`]. `VICTORY_HOST_FLOAT`: a set of those bits
+/// (decimal or `0x` hex; 23 is all of them); unset or `0`, none, as before.
+///
+/// From foxhound 03ab739, measured there on an RTX 4070 SUPER (the night drive, replayed
+/// turn by turn with the CPU's writes as recorded): in two of four replays the title's
+/// pipelines took 50.7 -> 40.3 and 44.4 -> 36.5 ms with all four bits
+/// (`CS_GatherRaymarchedLocalLightsClassified30` 5.0 -> 1.2 ms, the tiled lighting
+/// `TL_PS_NoDir` 4.1 -> 0.2 ms); in the other two the old forms were fast too. Off by default
+/// here until a run on the test PC.
+///
+/// Part of the translation: the shader cache keys on it ([`host_settings`]).
+pub fn host_float() -> u32 {
+    static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *BITS.get_or_init(|| {
+        let value = std::env::var("VICTORY_HOST_FLOAT").ok();
+        parse_set(value.as_deref(), HOST_FLOAT_DEFAULT, HOST_FLOAT_ALL)
+    })
+}
+
+/// What [`host_float`] may hold.
+pub const HOST_FLOAT_ALL: u32 = rdna::MAX_MIN | rdna::LEGACY | rdna::MED3 | rdna::ZERO_SIGN;
+/// [`host_float`] when unset: none.
+pub const HOST_FLOAT_DEFAULT: u32 = 0;
+
 /// The bits of [`rdna_float`].
 pub mod rdna {
     /// `v_max_f32` and the like: the host's FMax and FMin, without the code
@@ -434,6 +462,10 @@ pub mod rdna {
     /// `v_fract_f32`: the host's Frc as it is.
     pub const FRACT: u32 = 8;
     pub const ALL: u32 = 15;
+    /// With [`LEGACY`], +0 where a factor is 0 (as the hardware's zero), and
+    /// the product as it rounds elsewhere: no plain product of bounded
+    /// factors (only [`super::host_float`]).
+    pub const ZERO_SIGN: u32 = 16;
 }
 
 /// A switch's set of bits; `unset` when it is unset or unreadable. Pure, for
@@ -586,6 +618,7 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
 
 mod mesh_link;
 pub use mesh_link::{link_mesh, link_pixel, mesh_link_enabled, mesh_requires_link};
+mod water_light_writers;
 mod water_tile_append;
 
 fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
@@ -608,6 +641,12 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
         })?;
     if lower::host_max_wave() == 32 && c.digest == water_tile_append::CONTAINER_ID {
         water_tile_append::rewrite(&mut native)?;
+        if water_tile_append::local_plain() {
+            water_tile_append::local_to_plain(&mut native)?;
+        }
+    }
+    if lower::host_max_wave() == 32 && water_light_writers::on() {
+        water_light_writers::rewrite(&c.digest, &mut native);
     }
     let p = crate::spill::build(&native)?;
     // Structurisation first: tracing per-lane descriptors needs it (its
@@ -1279,7 +1318,7 @@ fn safe_single_wave_widen(
 /// translates it, with `VICTORY_WAVE_WIDE` unset. Off for every other program: that form puts
 /// group barriers inside branches and loops (see [`emit_once`]).
 fn wide_by_default(digest: &[u8; 16], threads: u32) -> bool {
-    const GROUPS_OF_64: [[u8; 16]; 17] = [
+    const GROUPS_OF_64: [[u8; 16]; 18] = [
         [0x58, 0x1d, 0xab, 0x2c, 0xd8, 0xbc, 0xf2, 0x2e, 0x5c, 0x96, 0x4b, 0x98, 0xe9, 0x03, 0x48, 0xd1],
         [0x24, 0x31, 0xbb, 0xe7, 0xdc, 0x15, 0x4a, 0xd7, 0x59, 0xd2, 0x0b, 0xc9, 0x54, 0x82, 0x9c, 0x1c],
         [0x24, 0x12, 0x6c, 0x14, 0xdc, 0x76, 0x19, 0xb0, 0x82, 0xef, 0x57, 0x12, 0x96, 0x03, 0x88, 0x90],
@@ -1294,6 +1333,11 @@ fn wide_by_default(digest: &[u8; 16], threads: u32) -> bool {
         [0x27, 0x7f, 0x65, 0x9e, 0x06, 0xf0, 0x2b, 0xa2, 0x68, 0x5a, 0xff, 0x1d, 0x0d, 0xf0, 0x3f, 0x5e],
         [0x4f, 0xa5, 0x83, 0x20, 0xd7, 0x61, 0xbf, 0x55, 0x81, 0x20, 0xf9, 0x2c, 0x19, 0xd3, 0x84, 0xaa],
         [0xe4, 0x91, 0x94, 0x2b, 0xdc, 0xb5, 0x01, 0x47, 0x3a, 0x9a, 0x4a, 0x00, 0xa0, 0xbd, 0x59, 0x33],
+        // The fourth GPU particle emitter from models (`GpuParticleEmit:CS_Emit_..._AttachMesh`,
+        // pipeline hash 407eca669212d400, groups of 64): refused the same way, its dispatches
+        // dropped every frame; widened it translates (2 branches taken wave-wide). From
+        // foxhound 4ec928a, not run in the game there.
+        [0x37, 0x0e, 0x87, 0xce, 0x06, 0x2b, 0x9a, 0x4d, 0xed, 0x2a, 0xa7, 0x90, 0xf9, 0xea, 0x6b, 0xfd],
         // CS_CollisionRaytraced
         [0xd3, 0x2c, 0xbc, 0xbf, 0xff, 0x6a, 0x0c, 0x04, 0x80, 0xb5, 0x06, 0xd8, 0xf7, 0xd6, 0x58, 0xf9],
         // The trees' instance culling (`InstanceCulling:CS_Tree_BatchCull`, its

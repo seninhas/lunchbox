@@ -10,6 +10,19 @@ DLSS Quality, launched with `Play-MyRig.cmd`.
 
 ### Open
 
+- **From foxhound** (`victory-shader`, `host.rs`). None checked on the test PC.
+  - **Water on 32-lane cards** (`VICTORY_WATER_ALL_WRITE`, `VICTORY_WATER_LOCAL_PLAIN`, both on;
+    `=0` as before): every lane of the water's tiled light programs stores the tile's column, and
+    tiles with local lights go to the plain list, whose program ends. Replayed in foxhound
+    (boat scene, RTX 4070 SUPER): the dark blocks on the water gone, the frame 55.6 to 45.9 ms
+    on the card.
+  - **The fourth particle emitter from models widened** (`_AttachMesh`, 407eca669212d400): its
+    dispatches were dropped every frame on 32-lane cards.
+  - **Exact float forms on NVIDIA** (`VICTORY_HOST_FLOAT=23`, off): max/min/med3 and the legacy
+    products as the host's own operations, checked bit for bit on the card by a test. In
+    foxhound's replays the title's pipelines 50.7 to 40.3 ms in two of four, no change in the
+    other two.
+
 - **Upstream fixes from the 30 Nov sweep** (`descriptor/host.rs`, `host/send.rs`, `shadow.rs`,
   `resource.rs`). None checked on the test PC.
   - **Remapped-range history compacted once in a while** (`VICTORY_REMAP_SLACK`, on; `=0` as

@@ -1427,7 +1427,10 @@ fn create() -> anyhow::Result<Host> {
             // host-neutral bits (2, the legacy products) elsewhere.
             let amd = crate::indirect::amd(&device);
             let forced = std::env::var_os("VICTORY_HOST_RDNA").is_some_and(|v| v == "1");
-            victory_shader::emit::set_host_rdna(forced || amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64);
+            let rdna = forced || amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64;
+            victory_shader::emit::set_host_rdna(rdna);
+            // (`VICTORY_HOST_FLOAT`'s forms, checked on NVIDIA cards only.)
+            victory_shader::emit::set_host_nvidia(!rdna && crate::indirect::nvidia(&device));
         }
         // Every translated shader is SM 6.6: below it each pipeline is refused (E_INVALIDARG),
         // and the title falls over within seconds (Windows 10's own D3D12, 2026-11-27).
