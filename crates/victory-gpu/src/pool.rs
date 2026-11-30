@@ -1256,6 +1256,9 @@ pub(crate) unsafe fn texture(
             crate::residency::allocation_error(&e);
             tracing::warn!(error = %e, "no block of texture memory");
         }
+        if let Some(h) = &heap {
+            crate::alive::heap(h, std::panic::Location::caller());
+        }
         if let Some(h) = &heap
             && let Err(e) = crate::host::resident_soon(device, h, true)
         {
@@ -1400,6 +1403,7 @@ pub(crate) fn cpu_buffer(device: &ID3D12Device, kind: CpuBuffer, size: u64) -> O
             return None;
         }
         let heap = heap?;
+        crate::alive::heap(&heap, std::panic::Location::caller());
         let waited = crate::host::resident(device, &heap).and_then(|()| match kind {
             CpuBuffer::Upload => Ok(()),
             CpuBuffer::Shared => crate::host::mapped(device),
