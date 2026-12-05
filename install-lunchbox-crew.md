@@ -235,6 +235,9 @@ if (-not (Test-Path $LlamaExe)) {
     Write-Host "Scanning ggml-org/llama.cpp releases for build >= b12977 with Windows x64 CUDA binaries..." -ForegroundColor Cyan
     $Releases = Invoke-RestMethod -Uri "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=15" -Headers @{ "User-Agent" = "Lunchbox-Win11-Setup" }
 
+    # Releases ship several CUDA builds side by side (e.g. 12.4 AND 13.5), so the asset
+    # pick below must use the same CUDA major that selected the release.
+    $CudaMajor = 13
     $TargetRelease = $Releases | Where-Object {
         ($_.tag_name -match '^b(\d+)$' -and [int]$Matches[1] -ge 12977) -and
         ($_.assets.name -match '^llama-.*-bin-win-cuda-13\..*-x64\.zip$') -and
@@ -242,7 +245,8 @@ if (-not (Test-Path $LlamaExe)) {
     } | Select-Object -First 1
 
     if (-not $TargetRelease) {
-        Write-Warning "No CUDA 13.x build found; falling back to CUDA 12.x (check it supports sm_120 Blackwell)."
+        Write-Warning "No CUDA 13.x build found; falling back to CUDA 12.x (Blackwell sm_120 needs CUDA 12.8+; 12.4 builds may not use the GPU properly)."
+        $CudaMajor = 12
         $TargetRelease = $Releases | Where-Object {
             ($_.tag_name -match '^b(\d+)$' -and [int]$Matches[1] -ge 12977) -and
             ($_.assets.name -match '^llama-.*-bin-win-cuda-12\..*-x64\.zip$') -and
@@ -254,8 +258,9 @@ if (-not (Test-Path $LlamaExe)) {
         throw "No prebuilt Windows CUDA release >= b12977 found on ggml-org/llama.cpp."
     }
 
-    $BinAsset    = $TargetRelease.assets | Where-Object { $_.name -match '^llama-.*-bin-win-cuda-.*-x64\.zip$' } | Select-Object -First 1
-    $CudartAsset = $TargetRelease.assets | Where-Object { $_.name -match '^cudart-llama-bin-win-cuda-.*-x64\.zip$' } | Select-Object -First 1
+    $BinAsset    = $TargetRelease.assets | Where-Object { $_.name -match "^llama-.*-bin-win-cuda-$CudaMajor\..*-x64\.zip$" } | Sort-Object name -Descending | Select-Object -First 1
+    $CudartAsset = $TargetRelease.assets | Where-Object { $_.name -match "^cudart-llama-bin-win-cuda-$CudaMajor\..*-x64\.zip$" } | Sort-Object name -Descending | Select-Object -First 1
+    Write-Host "Selected CUDA $CudaMajor assets: $($BinAsset.name) + $($CudartAsset.name)"
 
     foreach ($Asset in @($CudartAsset, $BinAsset)) {
         $ZipPath = Join-Path $TempZipDir $Asset.name
