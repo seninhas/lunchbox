@@ -103,6 +103,7 @@ Takeaways:
 
 Removed: Lunchbox app and data, the npm `@anthropic-ai/claude-code` and `@qwen-code/qwen-code`
 installs, the `agy` CLI, Grok Build (`~/.grok`), llama.cpp, the model files, `~/.qwen`, the
-launcher scripts, the Path entries the playbook added, the `CLAUDE_CODE_GIT_BASH_PATH` setting,
-and this checkout. Things older than the project (Antigravity IDE, the native `claude.exe`,
-Ollama, Git, Node, PowerShell 7) were left in place.
+launcher scripts, the Path entries the playbook added, and this checkout. Kept on purpose:
+the `CLAUDE_CODE_GIT_BASH_PATH` setting in `~/.claude/settings.json` (harmless, helps any Claude
+Code), and things older than the project (Antigravity IDE, the native `claude.exe`, Ollama, Git,
+Node, PowerShell 7).
